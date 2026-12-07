@@ -119,6 +119,7 @@ def _validate_report(
     components: list[str],
     visible_evidence: set[str] | None,
     required_evidence_id: str | None,
+    topic_recovery_passed: bool = False,
 ) -> dict:
     """按当前角色可见的证据和应用契约校验报告。"""
     try:
@@ -143,9 +144,18 @@ def _validate_report(
             for item in (observations[eid] for eid in hypothesis.evidence_ids)
         ):
             raise ModelError("A confirmed hypothesis requires current observation evidence")
-    target = validated.recommended_action.target
-    if target and target not in components:
+    action = validated.recommended_action
+    if action.target and action.target not in components:
         raise ModelError("Model suggested a target outside the application contract")
+    if action.kind == "restart_application":
+        if topic_recovery_passed:
+            raise ModelError("原事件的 Topic 已通过恢复验收，请复核回执并避免重复建议重启。")
+        if not any(
+            observations[eid]["tool"] in {"inspect_process", "query_metrics", "search_logs"}
+            and observations[eid]["raw"].get("status") == "ok"
+            for eid in action.evidence_ids
+        ):
+            raise ModelError("重启建议须引用本次调查的进程、指标或日志证据。仅有静默事实或历史案例时应先补证。")
     _validate_stall_timing(validated, observations, components)
     return validated.model_dump(mode="json")
 
@@ -188,6 +198,7 @@ def investigate(
     记录为失败。调查完成表示报告已生成，故障是否恢复由独立验收判断。
     """
     incident = store.incident(incident_id)
+    acceptance = incident.get("launch_restart", {}).get("topic_acceptance", {})
     contract = store.contract(incident["app_id"])
     if mode not in INVESTIGATION_MODES:
         raise ValueError("Unknown investigation mode")
@@ -272,6 +283,7 @@ def investigate(
             partial(
                 _validate_report, store=store, run_id=run_id, components=contract["components"],
                 visible_evidence=visible_evidence, required_evidence_id=evidence_id,
+                topic_recovery_passed=acceptance.get("state") == "PASSED",
             ),
             memory.current, {"agent_role": role, "investigation_mode": mode}, metadata,
             final_tool=SUBMIT_REPORT, initial_evidence_ids=initial_evidence,

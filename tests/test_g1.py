@@ -13,12 +13,12 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from robotops_benchmarks.context import compare, protocol_valid
 
-from robotops.agent.client import DeepSeekClient
+from robotops.agent.client import DeepSeekClient, ModelError
 from robotops.agent.context import ContextSnapshots, aggregate_logs, assemble, canonical
 from robotops.agent.memory import MemoryStore, WorkingMemory
 from robotops.agent.supervision import RoleScope
 from robotops.agent.usage import summarize_usage
-from robotops.agent.workflow import investigate
+from robotops.agent.workflow import _validate_report, investigate
 from robotops.api import create_app
 from robotops.config import Config
 from robotops.models import ApplicationContract, IncidentCreate
@@ -830,6 +830,35 @@ def test_case_is_never_accepted_as_current_root_cause(investigation):
 
     run = investigate(store, None, incident["id"], model, "fixture")
     assert run["state"] == "FAILED" and "current observation" in run["error"]
+
+
+@pytest.mark.parametrize(("tool", "passed", "error"), [
+    ("retrieve_cases", False, "须引用本次调查"),
+    ("inspect_process", True, "已通过恢复验收"),
+    ("inspect_process", False, None),
+])
+def test_restart_suggestion_requires_observation_and_unverified_recovery(investigation, tool, passed, error):
+    store, contract, incident = investigation
+    run_id = store.start_run(incident["id"], "fixture")
+    evidence_id = store.save_evidence(run_id, tool, {
+        "status": "ok", "data": {"components": {"planner": {"process": {"alive": False}}}},
+    })
+    report = {
+        **manual_report(),
+        "recommended_action": {
+            "kind": "restart_application", "target": "planner",
+            "reason": "处理进程已退出", "evidence_ids": [evidence_id],
+        },
+    }
+    options = {
+        "store": store, "run_id": run_id, "components": contract.components,
+        "visible_evidence": None, "required_evidence_id": None, "topic_recovery_passed": passed,
+    }
+    if error:
+        with pytest.raises(ModelError, match=error):
+            _validate_report(json.dumps(report), **options)
+    else:
+        assert _validate_report(json.dumps(report), **options)["recommended_action"] == report["recommended_action"]
 
 
 def test_offline_comparison_reports_failures_and_negative_savings():

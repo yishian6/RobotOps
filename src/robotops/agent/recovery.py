@@ -172,14 +172,21 @@ class InvestigationRecovery:
             reason = "连续工具批次未获得新线索，调查已用现有证据收尾。请补充现场观测。"
         elif closing_reason == "context_window":
             reason = "请求超出工作上下文窗口，调查已用现有证据收尾。请缩小排查范围。"
+        elif closing_reason == "no_available_observations":
+            reason = "现有记录只覆盖触发观测。需采集发布进程状态、上游输入或接收链路来判断能否修复。"
         else:
             reason = f"{closing_reason} 反复返回同类错误或跳过结果，调查已用现有证据收尾。"
+        needs_observation = closing_reason in {"no_available_observations", "no_progress"}
         return DiagnosticReport.model_validate({
             "status": "needs_human",
             "summary": reason,
             "recommended_action": {
-                "kind": "manual_review", "reason": reason,
+                "kind": "collect_more_evidence" if needs_observation else "manual_review",
+                "reason": reason,
                 "evidence_ids": list(dict.fromkeys(self.evidence_ids)),
             },
-            "unresolved_questions": ["根据现有观测人工复核仍未验证的故障假设。"],
+            "unresolved_questions": [
+                "哪项缺失的现场观测能区分当前假设？" if needs_observation
+                else "根据现有观测人工复核仍未验证的故障假设。"
+            ],
         }).model_dump(mode="json")
