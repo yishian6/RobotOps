@@ -28,8 +28,6 @@ RobotOps 在机器人主机上运行。**C++ 负责 ROS 1 感知和 Topic 验收
 | SQLite、证据文件与 Redis | `ros-facts.db` 保存 C++ 事实，`runtime.db` 保存事件、任务、案例、证据索引、快照与报告。文件保留证据原文和 Trace，Redis 可缓存已校验的日志页 |
 | [配置](config/)、[示例](examples/)、[评测](benchmarks/)、[测试](tests/) | 运行配置、版本化 Prompt、Skill、可运行故障场景、对照实验和回归用例 |
 
-[项目技术文档](doc/RobotOps_技术文档.md) · [阶段汇报与实测](doc/RobotOps_当前版本汇报.md) · [上下文管理](doc/RobotOps_上下文管理.md)
-
 ## 快速开始
 
 需要 Linux、Python 3.11+，以及支持 FTS5 和 JSON 函数的 SQLite。用 uv 从锁文件安装。
@@ -104,7 +102,7 @@ build/ros1_facts/robotops_ros1_facts camera /camera/image_raw 2000 \
 
 示例中，订阅后等不到首条消息的阈值是 **10 秒**，开始收到消息后的停发阈值是 **2 秒**。每个事实库绑定一个应用和一个 Topic，Worker 的 `--facts-db` 指向采集器写入的库。Python 将实时通知和只读回放按来源、序号去重。
 
-自动调查默认最多 6 次模型请求。只收到完整的触发事实、缺少现场适配器且没有适用案例时，首轮直接提交报告。适用的 Topic Skill 随系统消息下发，名称和指纹可在 Trace 查到。 [首次请求与工具流转](doc/RobotOps_上下文管理.md#ros-1-自动调查的首次请求)
+自动调查默认最多 6 次模型请求。只收到完整的触发事实、缺少现场适配器且没有适用案例时，首轮直接提交报告。适用的 Topic Skill 随系统消息下发，名称和指纹可在 Trace 查到。
 
 ### 为一个独立的 ROS 1 launch 启用一次重启
 
@@ -126,7 +124,7 @@ uv run robotops run --restart-on-exit --verify-topic /camera/image_raw \
   roslaunch camera_driver camera.launch
 ```
 
-重启的 launch 稳定后，C++ 检查同一发布节点的连续新消息，跳过首条锁存回放。允许的消息间隔取契约的 `health.max_output_silence_seconds`，默认 1 秒。连续窗口至少 5 秒，且至少是允许间隔的三倍。可在事件详情的 `launch_restart.topic_acceptance` 查看验收结果。只有 `PASSED` 会把关联退出事件转为 `RESOLVED`。 [真实 Noetic 验收](doc/RobotOps_当前版本汇报.md#m4-重启后的-topic-业务验收)
+重启的 launch 稳定后，C++ 检查同一发布节点的连续新消息，跳过首条锁存回放。允许的消息间隔取契约的 `health.max_output_silence_seconds`，默认 1 秒。连续窗口至少 5 秒，且至少是允许间隔的三倍。可在事件详情的 `launch_restart.topic_acceptance` 查看验收结果。只有 `PASSED` 会把关联退出事件转为 `RESOLVED`。
 
 ### 监测已有 systemd 服务
 
@@ -153,7 +151,7 @@ uv run robotops monitor
 
 从 `GET /incidents/{id}` 查触发事实和恢复回执，自动调查的运行 ID 在 `automatic_run_id`。用 `GET /runs/{run_id}` 看报告，用该运行下的 `/evidence/{evidence_id}` 回查原始证据。查看 `/trace` 中的 `context_sequence`，再查 `/contexts/{sequence}` 可还原模型当轮实际输入。运行 `COMPLETED` 表示报告已交付，事件 `RESOLVED` 表示原 Topic 的恢复验收通过。
 
-常用配置包括 `DEEPSEEK_API_KEY`、`ROBOTOPS_MODEL`、`ROBOTOPS_DATA_DIR` 和 `ROBOTOPS_CONTEXT_COMPACT_AFTER_TOKENS`。配置优先级为环境变量、TOML、默认值。默认输入估算裁剪阈值为 131,072 Token，模型总窗口单独配置。 [运行配置](config/robotops.toml) · [窗口与快照细节](doc/RobotOps_上下文管理.md#6-m5-请求前的窗口裁剪)
+常用配置包括 `DEEPSEEK_API_KEY`、`ROBOTOPS_MODEL`、`ROBOTOPS_DATA_DIR` 和 `ROBOTOPS_CONTEXT_COMPACT_AFTER_TOKENS`。配置优先级为环境变量、TOML、默认值。默认输入估算裁剪阈值为 131,072 Token，模型总窗口单独配置。 [运行配置](config/robotops.toml)
 
 ### 可选 Redis 分页缓存
 
