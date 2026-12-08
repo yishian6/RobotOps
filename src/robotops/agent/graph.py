@@ -19,7 +19,7 @@ from .client import AssistantMessage, ContextLengthError, DeepSeekClient, ModelE
 from .context import ContextSnapshots, Strategy, assemble, fit_context_window
 from .recovery import MAX_STALLED_ROUNDS, OPTIONAL_TOOLS, InvestigationRecovery
 
-DEFAULT_MAX_MODEL_CALLS = 8
+DEFAULT_MAX_MODEL_CALLS = 6
 
 
 class ModelCallBudget:

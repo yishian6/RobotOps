@@ -70,6 +70,46 @@ def test_report_rejects_first_sample_stall_when_cited_observations_show_prior_co
     assert _validate_report(json.dumps(report, ensure_ascii=False), **options)["status"] == "proposed"
 
 
+def test_confirmed_hypothesis_requires_a_live_probe(runtime):
+    """
+        静默观测只能证明"没有消息"，不能证明原因；确认假设必须引用真实现场探针。
+    """
+    store, _, incident = runtime
+    run_id = store.start_run(incident["id"], "fixture")
+    silence = store.save_evidence(run_id, "ros1_topic_observation", {
+        "status": "ok",
+        "data": {"kind": "topic_startup_timeout", "silent_ms": 700, "threshold_ms": 700},
+    })
+    probe = store.save_evidence(run_id, "inspect_ros_topic", {
+        "status": "ok",
+        "data": {"topic": "/smoke/output", "registration": "Publishers: /camera"},
+    })
+    report = {
+        "status": "proposed",
+        "summary": "采集窗口内没有收到消息。",
+        "hypotheses": [{
+            "cause": "发布节点未登记",
+            "assessment": "supported",
+            "evidence_ids": [silence],
+        }],
+        "recommended_action": {
+            "kind": "collect_more_evidence",
+            "reason": "确认发布节点登记",
+            "evidence_ids": [silence],
+        },
+        "unresolved_questions": ["发布节点是否已登记？"],
+    }
+    options = {
+        "store": store, "run_id": run_id, "components": ["producer", "processor"],
+        "visible_evidence": None, "required_evidence_id": None,
+    }
+    with pytest.raises(ModelError, match="live probe"):
+        _validate_report(json.dumps(report, ensure_ascii=False), **options)
+
+    report["hypotheses"][0]["evidence_ids"] = [probe]
+    assert _validate_report(json.dumps(report, ensure_ascii=False), **options)["status"] == "proposed"
+
+
 @pytest.fixture
 def runtime(tmp_path):
     """
@@ -167,7 +207,7 @@ def test_last_request_reserves_the_report(runtime, submits_report):
     ])
 
 
-def test_manual_investigation_stops_after_three_empty_log_checks(runtime):
+def test_investigation_stops_after_three_empty_log_checks(runtime):
     store, _, incident = runtime
     offered = []
 
@@ -190,11 +230,11 @@ def test_manual_investigation_stops_after_three_empty_log_checks(runtime):
     manifest = ContextSnapshots(store, run["id"]).get(4)["manifest"]
     assert manifest["report_only"] == "no_progress" and manifest["stalled_tool_batches"] == 3
     assert manifest["model_budget"] == {
-        "limit": 8, "claimed": 4, "remaining": 4, "reserved_for_parent_report": 0,
+        "limit": 6, "claimed": 4, "remaining": 2, "reserved_for_parent_report": 0,
     }
 
 
-def test_progress_uses_observation_content_across_reads_and_dispatches():
+def test_progress_uses_observation_content_across_reads():
     first_log = {"at": "t1", "message": "started"}
     second_log = {"at": "t2", "message": "waiting"}
     log = {"runtime_id": "r1", "rows": [first_log, second_log]}
@@ -210,17 +250,7 @@ def test_progress_uses_observation_content_across_reads_and_dispatches():
         "status": "ok", "data": {**log, "rows": [second_log]},
     })
     assert not recovery.record_progress("read_evidence", {"status": "ok", **evidence["ev-1"]})
-    assert not recovery.record_progress("dispatch_investigation", {
-        "status": "ok", "findings": [{"support_ids": ["ev-2"]}],
-    })
-    supervisor = InvestigationRecovery(evidence.__getitem__)
-    assert supervisor.record_progress("dispatch_investigation", {
-        "status": "ok", "findings": [{"support_ids": ["ev-1"]}],
-    })
-    assert not supervisor.record_progress("dispatch_investigation", {
-        "status": "ok", "findings": [{"support_ids": ["ev-2"]}],
-    })
-    assert supervisor.record_progress("read_evidence", {"status": "ok", **evidence["ev-1"]})
+    assert not recovery.record_progress("read_evidence", {"status": "ok", **evidence["ev-2"]})
     assert recovery.record_progress("search_logs", {
         "status": "ok", "data": {**log, "rows": [{**second_log, "at": "t3"}]},
     })
@@ -399,7 +429,9 @@ def test_langgraph_executes_real_tools_and_persists_trace(runtime):
     ).hexdigest()
     assert snapshot["messages_sha256"] == actual_hash
     assert snapshot["messages"][0]["role"] == "system"
-    assert snapshot["tools"][:-1] == tool_definitions()
+    assert snapshot["tools"][:-1] == [
+        tool for tool in tool_definitions() if tool["function"]["name"] != "inspect_ros_topic"
+    ]
     assert snapshot["tools"][-1]["function"]["name"] == "submit_report"
     assert protocol[1]["usage"]["prompt_tokens"] == 10
 
@@ -552,6 +584,6 @@ def test_api_missing_key_does_not_create_a_running_investigation(tmp_path):
         incident = client.post(
             "/incidents", json={"app_id": "pipeline", "symptom": "无输出"}
         ).json()
-        assert client.post(f"/incidents/{incident['id']}/investigate").status_code == 503
+        assert client.post(f"/incidents/{incident['id']}/investigate").status_code == 404
         assert client.get(f"/incidents/{incident['id']}").json()["state"] == "OPEN"
         assert client.get("/runs/missing/trace").status_code == 404

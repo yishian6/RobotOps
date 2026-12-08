@@ -2,7 +2,6 @@
     全面复查发现的问题：每个用例对应实际状态/输入边界，不评测真实模型质量。
 """
 
-import hashlib
 import json
 from concurrent.futures import ThreadPoolExecutor
 
@@ -12,7 +11,6 @@ from robotops_examples.pipeline.observer import PipelineObserver
 from robotops_examples.pipeline.runtime import PipelineRuntime
 
 from robotops.agent.context import ContextSnapshots
-from robotops.agent.prompt_loader import load_investigation_prompt
 from robotops.api import create_app
 from robotops.config import Config
 from robotops.models import ApplicationContract, IncidentCreate
@@ -68,82 +66,6 @@ def test_core_accepts_real_component_names_without_example_defaults(tmp_path):
         assert client.post("/applications", json=body).status_code == 201
         assert client.get("/applications/navigation").json()["components"] == body["components"]
         assert client.post("/applications", json={"app_id": "unspecified"}).status_code == 422
-
-
-def test_prompt_input_stays_pinned_until_application_restart(tmp_path):
-    """
-        验证启动后修改磁盘模板不会改变已固定的模型输入及轨迹身份。
-
-        Args:
-            tmp_path: pytest 提供的独立临时目录，隔离本用例的数据库、证据和文件资源。
-
-        Returns:
-            None: 全部断言与预期异常检查通过时正常结束。
-    """
-    snapshot = load_investigation_prompt()
-    templates = {"system": snapshot.system, "task": snapshot.task}
-    root = tmp_path / "prompts"
-    folder = root / "investigation/v1"
-    folder.mkdir(parents=True)
-
-    def write_version(system):
-        """
-            改写磁盘候选文本以验证已启动服务不会重新读取它。
-
-            Args:
-                system: 本次写入的系统模板正文，任务模板取自外层固定快照。
-
-            Returns:
-                None: 覆盖测试目录中的模板和匹配的新清单。
-        """
-        current = {**templates, "system": system}
-        for name, text in current.items():
-            (folder / f"{name}.txt").write_text(text)
-        manifest = {
-            "name": "investigation",
-            "version": "v1",
-            "change_note": "回归测试模板。",
-            "sha256": hashlib.sha256(
-                json.dumps(current, ensure_ascii=False, sort_keys=True).encode()
-            ).hexdigest(),
-        }
-        (folder / "manifest.json").write_text(json.dumps(manifest))
-
-    write_version(templates["system"])
-
-    def model(messages, tools):
-        """
-            检查输入仍来自启动快照，再返回协议测试报告。
-
-            Args:
-                messages: 按协议排列的消息列表，包含系统约束、事件以及助手与工具的历史交互。
-                tools: 可调用工具的函数定义列表，包含名称、说明和参数 Schema。
-
-            Returns:
-                dict: 固定的合法升级报告消息。
-        """
-        assert "changed-after-startup" not in messages[0]["content"]
-        return {"message": {"role": "assistant", "content": json.dumps(manual_report())}}
-
-    app = create_app(
-        Config(data_dir=tmp_path / "data", prompts_dir=root, prompt_version="v1"), complete=model
-    )
-    with TestClient(app) as client:
-        pinned = client.get("/health").json()["prompt"]
-        # 写入一份清单也合法的新模板，排除“因指纹不匹配读失败”造成未采用新内容的假通过。
-        write_version(templates["system"] + "\nchanged-after-startup")
-        assert (
-            client.post(
-                "/applications",
-                json={"app_id": "pipeline", "components": ["producer", "processor"]},
-            ).status_code
-            == 201
-        )
-        incident = client.post("/incidents", json={"app_id": "pipeline", "symptom": "test"}).json()
-        run = client.post(f"/incidents/{incident['id']}/investigate").json()
-        assert run["state"] == "COMPLETED"
-        snapshot = client.get(f"/runs/{run['id']}/trace").json()[0]
-        assert snapshot["sha256"] == pinned["sha256"]
 
 
 def test_failed_initialization_does_not_leave_runtime_marked_active(tmp_path, monkeypatch):

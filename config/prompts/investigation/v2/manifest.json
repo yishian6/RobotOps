@@ -1,6 +1,6 @@
 {
   "name": "investigation",
   "version": "v2",
-  "sha256": "2af6e3a3909888cf70d1bed9213dc01f08c5294cd3364baca931ccbb2d3d9056",
-  "change_note": "G1/M5：结构化记忆、反证保护、日志预览与分页、报告时序核对。"
+  "sha256": "fea3313c3f98089ff6ee3f34b7ec1181c17f817db5b9cef3328da3860c40ab3d",
+  "change_note": "G1/M5：结构化记忆、反证保护、日志分页、报告时序与恢复建议核对。"
 }

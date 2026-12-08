@@ -6,37 +6,30 @@ from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse
 
 from . import __version__
-from .agent.client import DeepSeekClient, ModelError
 from .agent.context import ContextSnapshots
 from .agent.memory import MemoryStore
 from .agent.prompt_loader import load_investigation_prompt
-from .agent.supervision import ROLE_PROMPT_VERSION, load_role_prompts
 from .agent.usage import summarize_usage
-from .agent.workflow import DEFAULT_API_MODE, INVESTIGATION_MODES, InvestigationMode, investigate
 from .config import Config
 from .models import ApplicationContract, IncidentCreate, ServiceRegistration
-from .observations import ObservationSource, ObservationUnavailable
+from .observations import ObservationUnavailable
 from .retrieval import CaseCreate, CaseLibrary
 from .service_manager import ServiceManager, SystemdServiceManager
 from .storage import ConflictError, Store
 
 
 def create_app(
-    config: Config | None = None, complete=None, observer: ObservationSource | None = None, *,
+    config: Config | None = None, *,
     service_manager: ServiceManager | None = None,
 ):
     """
-        构造核心服务，只接收配置、模型调用和只读观测，不启动示例进程。
+        构造核心服务，接收配置和服务状态探测器，不启动示例进程。
 
-        config 缺省时由 Config.load 合并配置文件和环境变量；complete 缺省时使用真实
-        DeepSeek。observer 由应用组装方传入，未接入时相关工具返回 unavailable。
         Prompt 先完成验证再创建存储，避免错误配置留下运行数据。示例的控制路由及子进程
         生命周期由 examples/pipeline/app.py 管理，核心不导入示例包。
 
         Args:
             config (Config | None): 启动配置快照；为 None 时通过 Config.load() 合并文件与环境变量。
-            complete: 接收 messages/tools 的模型调用函数；为 None 时在实际调查时使用 DeepSeek。
-            observer (ObservationSource | None): 当前应用的只读观测适配器；为 None 时环境观测返回不可用。
             service_manager: 服务登记的只读探测入口；默认读取本机 systemd。
 
         Returns:
@@ -45,7 +38,6 @@ def create_app(
     # 启动时先固定配置和 Prompt 身份，再创建存储，避免错误模板配置留下业务数据。
     config = config or Config.load()
     prompt = load_investigation_prompt(config.prompt_version, config.prompts_dir)
-    role_prompts = load_role_prompts()
     store = Store(config.data_dir, redis_cache_url=config.redis_cache_url)
     service_manager = service_manager if service_manager is not None else SystemdServiceManager()
     app = FastAPI(title="RobotOps Agent", version=__version__)
@@ -80,20 +72,6 @@ def create_app(
                 JSONResponse: 含对应 HTTP 状态码和 detail 字段的错误响应。
         """
         return JSONResponse(status_code=409, content={"detail": str(exc)})
-
-    @app.exception_handler(ModelError)
-    async def model_unavailable(request: Request, exc: ModelError):
-        """
-            将业务异常转换为模型配置或服务不可用的 503响应，保持路由错误格式一致。
-
-            Args:
-                request (Request): FastAPI 传入的请求对象；此处理器不读取其正文。
-                exc (ModelError): 已由异常映射选中的业务异常，只序列化整理后的消息。
-
-            Returns:
-                JSONResponse: 含对应 HTTP 状态码和 detail 字段的错误响应。
-        """
-        return JSONResponse(status_code=503, content={"detail": str(exc)})
 
     @app.exception_handler(ValueError)
     async def invalid_request(request: Request, exc: ValueError):
@@ -134,9 +112,6 @@ def create_app(
                 "input_limit_tokens": config.context_window.input_limit_tokens,
                 "model_output_override_tokens": config.model_output_tokens,
             },
-            "investigation_modes": list(INVESTIGATION_MODES),
-            "default_investigation_mode": DEFAULT_API_MODE,
-            "supervision_prompt": {"version": ROLE_PROMPT_VERSION, "sha256": role_prompts.sha256},
         }
 
     @app.post("/applications", status_code=201)
@@ -317,38 +292,6 @@ def create_app(
             return store.execution_logs(incident_id, limit=limit)
         except OSError as exc:
             raise ObservationUnavailable("Console log is unavailable") from exc
-
-    @app.post("/incidents/{incident_id}/investigate")
-    def investigate_incident(incident_id: str, mode: InvestigationMode = DEFAULT_API_MODE):
-        """
-            同步执行一次只读调查；缺少模型密钥会在创建运行记录前返回错误。
-
-            同事件已有 RUNNING 调查时由存储层拒绝重复启动；图执行失败也会返回运行记录，
-            调用者需查看其中的 state/error，不能把 HTTP 响应成功等同于诊断成功。
-
-            Args:
-                incident_id (str): 已登记的异常事件 ID，用于绑定应用与调查状态。
-                mode (InvestigationMode): 默认单 Agent，可显式选择层级式调查。
-
-            Returns:
-                dict: 调查运行记录；必须检查 state/error，HTTP 成功不等同于诊断成功。
-        """
-        # 沿用同步入口，调用方可对同一事件选择一种调查方式。
-        store.incident(incident_id)
-        callback = complete or DeepSeekClient(config).complete
-        return investigate(
-            store,
-            observer,
-            incident_id,
-            callback,
-            config.model,
-            prompt,
-            config.context_strategy,
-            mode=mode,
-            role_prompts=role_prompts,
-            branch_timeout_seconds=config.branch_timeout_seconds,
-            context_window=config.context_window,
-        )
 
     @app.get("/runs/{run_id}")
     def investigation(run_id: str):

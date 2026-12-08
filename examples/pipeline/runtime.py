@@ -124,7 +124,7 @@ class PipelineRuntime:
         """
         instance = uuid4().hex
         errors = self.runtime / f"{component}.stderr.log"
-        with errors.open("w") as error_output:
+        with errors.open("a") as error_output:
             process = subprocess.Popen(
                 [
                     sys.executable,
@@ -206,7 +206,8 @@ class PipelineRuntime:
                 self.runtime / "private-controls.json",
                 {
                     "pause_source": mode == "input_stopped",
-                    "stall_processor": mode == "processing_stalled",
+                    "stall_instance": (read_json(self.runtime / "processor.json")["instance_id"]
+                                       if mode == "processing_stalled" else None),
                 },
             )
             self._set_config("wrong-channel" if mode == "config_mismatch" else "scan")
@@ -253,6 +254,18 @@ class PipelineRuntime:
                 "observed_at": utc_now(),
                 "components": components,
             }
+
+    def restart_processor(self, runtime_id: str, instance_id: str) -> bool:
+        """Restart the observed owned instance and keep the producer's destination."""
+        with self._lock:
+            if self.runtime is None or self.runtime.name != runtime_id:
+                return False
+            current = read_json(self.runtime / "processor.json")
+            if current["instance_id"] != instance_id:
+                return False
+            self._terminate(self.processes["processor"])
+            self._spawn("processor", current["bound_port"])
+            return True
 
     def public_file(self, name: str):
         """

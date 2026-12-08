@@ -4,15 +4,16 @@
 
 import hashlib
 import json
+import subprocess
 from collections.abc import Collection
 from datetime import datetime
 from typing import Annotated
 
-from pydantic import AwareDatetime, Field, ValidationError
+from pydantic import AwareDatetime, Field, TypeAdapter, ValidationError
 
 from .agent.memory import EvidenceID, MemoryStore, WorkingMemory
 from .evidence_cache import evidence_file_stamp
-from .models import ApplicationContract, Identifier, Model, utc_now
+from .models import ApplicationContract, Identifier, Model, RosTopic, utc_now
 from .observations import (
     ObservationSource,
     ObservationUnavailable,
@@ -198,6 +199,8 @@ class CaseArgs(Model):
 
 # 同一注册表同时生成模型工具定义并约束执行入口，避免“声明允许”和“实际可调”分离。
 TOOL_SPECS = {
+    "inspect_ros_topic": (NoArgs, "查询本次故障 Topic 在 ROS Master 上登记的发布者、订阅者和消息类型。"
+                          "登记不证明节点仍存活或消息仍在到达。"),
     "get_application_contract": (NoArgs, "读取本次事件的应用契约、组件和健康标准。"),
     "inspect_process": (NoArgs, "检查受管组件的真实进程状态、启动实例、内存与遥测。"),
     "query_metrics": (
@@ -227,6 +230,9 @@ TOOL_SPECS = {
     ),
 }
 DIRECT_OBSERVATION_TOOLS = {"inspect_process", "query_metrics", "search_logs", "get_recent_config_changes"}
+# 能"确认"假设的证据工具：必须是真正查了现场的探针。
+# 触发观测（ros1_topic_observation）、退出记录、历史案例和应用契约只能说明现象或方向。
+CONFIRMABLE_OBSERVATION_TOOLS = DIRECT_OBSERVATION_TOOLS | {"inspect_ros_topic"}
 
 
 def tool_definitions(allowed: Collection[str] | None = None) -> list[dict]:
@@ -364,8 +370,25 @@ class ToolGateway:
         try:
             if name == "get_application_contract":
                 data = self.store.contract(self.incident["app_id"])
-            elif name == "search_logs" and "execution_exit" in self.incident:
-                # 事件绑定到失败的那次启动，后续重启的同名进程不会替换这份现场记录。
+            elif name == "inspect_ros_topic":
+                fact = self.incident.get("ros_fact")
+                if fact is None:
+                    raise ObservationUnavailable("This event has no ROS Topic observation")
+                topic = TypeAdapter(RosTopic).validate_python(fact["topic"])
+                try:
+                    result = subprocess.run(
+                        ["rostopic", "info", topic], capture_output=True, text=True,
+                        errors="replace", timeout=3, check=False,
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    raise ObservationUnavailable("ROS Master query timed out") from exc
+                if result.returncode:
+                    raise ObservationUnavailable(result.stderr.strip()[:1024] or "ROS Topic query failed")
+                data = {"topic": topic, "registration": result.stdout[:4096]}
+            elif name == "search_logs" and (
+                "execution_exit" in self.incident or "console_event" in self.incident
+            ):
+                # 事件绑定到具体执行实例；控制台错误和退出共用同一份现场日志。
                 data = self.store.execution_logs(
                     self.incident["id"], args.keyword, args.limit, args.since,
                 )

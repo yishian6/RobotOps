@@ -87,6 +87,7 @@ def test_sdk_long_investigation_keeps_tool_pairs_and_retrievable_evidence(tmp_pa
     run = investigate(
         store, Logs(), incident["id"], client.complete, config.model,
         context_strategy="full", context_window=config.context_window,
+        max_model_calls=8,
     )
     assert run["state"] == "COMPLETED", run
     assert len(requests) == 7

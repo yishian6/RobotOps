@@ -21,6 +21,7 @@ from robotops.models import ApplicationContract, IncidentCreate
 from robotops.retrieval import CaseCreate, CaseLibrary
 from robotops.ros_facts import RosFact, investigate_fact, replay_facts, watch_facts
 from robotops.storage import Store
+from robotops.tools import ToolGateway
 
 
 def complete_with_ros_evidence(messages, _tools):
@@ -77,8 +78,9 @@ def test_ros_fact_is_dispatched_once_with_original_evidence(tmp_path, topic_fact
     assert prompt["skill"]["name"] == "ros1-topic-silence"
     assert len(prompt["skill"]["sha256"]) == 64
     first = ContextSnapshots(store, run["id"]).get(1)
-    assert [tool["function"]["name"] for tool in first["tools"]] == ["submit_report"]
-    assert first["manifest"]["report_only"] == "no_available_observations"
+    assert {tool["function"]["name"] for tool in first["tools"]} == {
+        "inspect_ros_topic", "read_evidence", "submit_report",
+    }
     health = json.loads(first["messages"][1]["content"])["contract"]["health"]
     assert health == {"max_output_silence_seconds": 1.0}
     assert store.contract("camera")["health"]["min_input_hz"] == 5.0
@@ -89,6 +91,25 @@ def test_ros_fact_is_dispatched_once_with_original_evidence(tmp_path, topic_fact
         )
     with pytest.raises(ValueError, match="Evidence integrity check failed"):
         store.read_evidence(run["id"], evidence_id)
+
+
+def test_ros_topic_tool_queries_the_trigger_topic_without_logs(tmp_path, topic_fact, monkeypatch):
+    store = Store(tmp_path)
+    store.register(ApplicationContract(app_id="camera", components=["camera"]))
+    incident_id = store.ingest_ros_fact("camera", topic_fact)
+    run_id = store.start_run(incident_id, "fixture", automatic=True)
+
+    def topic_info(argv, *, timeout, **_kwargs):
+        assert argv == ["rostopic", "info", "/smoke/output"]
+        assert timeout == 3
+        return subprocess.CompletedProcess(argv, 0, "Publishers: /camera", "")
+
+    monkeypatch.setattr("robotops.tools.subprocess.run", topic_info)
+    result = ToolGateway(store, None, run_id).execute("inspect_ros_topic", {})
+    assert result["status"] == "ok"
+    assert store.read_evidence(run_id, result["evidence_id"])["raw"]["data"] == {
+        "topic": "/smoke/output", "registration": "Publishers: /camera",
+    }
 
 
 def test_topic_skill_matches_stored_facts_and_keeps_the_same_tools(tmp_path, topic_fact):
@@ -183,7 +204,7 @@ def test_worker_replays_missing_facts_and_pending_tasks_after_restart(tmp_path, 
     config = Config(data_dir=tmp_path)
     assert watch_facts(config, "camera", path, once=True, max_model_calls=6) == 0
     assert store.incident(queued)["automatic_task_state"] == "COMPLETED"
-    pending, last = store.queued_ros_fact_incidents("camera")
+    pending, last = store.queued_automatic_incidents("camera")
     assert store.incident(pending)["ros_fact"] == topic_fact
     assert watch_facts(config, "camera", path, once=True, max_model_calls=6) == 0
     assert store.incident(pending)["automatic_task_state"] == "COMPLETED"
@@ -192,6 +213,46 @@ def test_worker_replays_missing_facts_and_pending_tasks_after_restart(tmp_path, 
     assert store.incident(last)["automatic_task_state"] == "COMPLETED"
     assert replay_facts(store, "camera", fact_db) == 0
     assert len(store.incidents()) == 3
+
+
+def test_worker_investigates_console_event_without_datagram(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    store.start_execution("camera", "exec-camera")
+    log = b"ERROR camera disconnected\n"
+    (tmp_path / "executions").mkdir()
+    (tmp_path / "executions" / "exec-camera.log").write_bytes(log)
+    incident_id = store.record_console_error("exec-camera", "ERROR", len(log))
+
+    class ConsoleClient:
+        def __init__(self, _config):
+            pass
+
+        def complete(self, messages, tools):
+            if messages[-1]["role"] == "tool":
+                evidence_id = json.loads(messages[-1]["content"])["evidence_id"]
+                return {"message": {"role": "assistant", "content": json.dumps({
+                    "status": "needs_human", "summary": "连接状态有待验证",
+                    "recommended_action": {
+                        "kind": "collect_more_evidence", "reason": "检查相机连接",
+                        "evidence_ids": [evidence_id],
+                    },
+                })}}
+            assert "search_logs" in {tool["function"]["name"] for tool in tools}
+            return {"message": {"role": "assistant", "tool_calls": [{
+                "id": "log", "type": "function",
+                "function": {"name": "search_logs", "arguments": "{}"},
+            }]}}
+
+    monkeypatch.setattr("robotops.ros_facts.DeepSeekClient", ConsoleClient)
+    monkeypatch.setattr("robotops.ros_facts.REPLAY_INTERVAL_SECONDS", 0.05)
+    assert watch_facts(Config(data_dir=tmp_path), "camera", None, once=True, max_model_calls=6) == 0
+    incident = store.incident(incident_id)
+    assert incident["state"] == "NEEDS_HUMAN"
+    assert incident["automatic_task_state"] == "COMPLETED"
+    run = store.run(incident["automatic_run_id"])
+    evidence_id, = run["report"]["recommended_action"]["evidence_ids"]
+    assert store.read_evidence(run["id"], evidence_id)["tool"] == "search_logs"
+    assert store.queued_automatic_incidents("camera") == []
 
 
 def test_live_worker_picks_up_a_fact_without_a_datagram(tmp_path, topic_fact, monkeypatch):
@@ -218,7 +279,7 @@ def test_live_worker_picks_up_a_fact_without_a_datagram(tmp_path, topic_fact, mo
 
 
 @pytest.mark.parametrize("has_cases, limit, expected_calls, reason", [
-    (False, 6, 1, "no_available_observations"),
+    (False, 6, 3, "update_working_memory"),
     (True, 2, 2, "model_call_budget"),
     (True, 6, 3, "update_working_memory"),
 ])
@@ -240,9 +301,10 @@ def test_fallback_report_cites_trigger_observation(
         call_count += 1
         if [tool["function"]["name"] for tool in tools] == ["submit_report"]:
             raise ModelError("Model could not finish the report")
-        assert {tool["function"]["name"] for tool in tools} == {
-            "retrieve_cases", "read_evidence", "submit_report",
-        }
+        expected = {"inspect_ros_topic", "read_evidence", "submit_report"}
+        if has_cases:
+            expected.add("retrieve_cases")
+        assert {tool["function"]["name"] for tool in tools} == expected
         return {"message": {"role": "assistant", "tool_calls": [{
             "id": f"memory-{call_count}", "type": "function",
             "function": {"name": "update_working_memory", "arguments": "{}"},
@@ -441,7 +503,7 @@ while not rospy.is_shutdown():
             sleep(0.1)
             pause.touch()
             wait_until(lambda: replay_facts(store, "camera", fact_db) == 1)
-            pending, = store.queued_ros_fact_incidents("camera")
+            pending, = store.queued_automatic_incidents("camera")
             later = store.incident(pending)["ros_fact"]
             assert later["sequence"] == 2 and later["kind"] == "topic_silent"
 

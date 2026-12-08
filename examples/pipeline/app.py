@@ -4,6 +4,7 @@
 
 from contextlib import asynccontextmanager
 from pathlib import Path
+from threading import Event, Thread
 from typing import Literal
 
 from fastapi import APIRouter
@@ -14,6 +15,7 @@ from robotops.models import ApplicationContract, Model
 from robotops.storage import ConflictError
 
 from .observer import PipelineObserver
+from .recovery import monitor
 from .runtime import PipelineRuntime
 
 
@@ -27,29 +29,28 @@ class FaultRequest(Model):
     ]
 
 
-def create_app(config: Config | None = None, complete=None, contract_file: Path | None = None):
+def create_app(config: Config | None = None, contract_file: Path | None = None):
     """
-        显式组装演示应用；配置/模型可注入测试替身，但 worker 始终是真实进程。
+        显式组装演示应用，worker 使用真实进程。
 
         契约默认与示例一起安装，也可通过 contract_file 指定。生命周期仅由本工厂负责，
         正常关闭时清理其子进程。核心工厂无需理解演示的文件布局、场景名或进程控制。
 
         Args:
             config (Config | None): 启动配置快照；为 None 时通过 Config.load() 合并文件与环境变量。
-            complete: 接收 messages/tools 的模型调用函数；为 None 时在实际调查时使用 DeepSeek。
             contract_file (Path | None): 可选示例契约路径；默认读取随包安装的 contract.json。
 
         Returns:
-            FastAPI: 组装核心接口、只读适配器和 /demo 控制路由后的示例服务。
+            FastAPI: 组装核心接口和 /demo 控制路由后的示例服务。
     """
     config = config or Config.load()
     source = contract_file or Path(__file__).with_name("contract.json")
     contract = ApplicationContract.model_validate_json(source.read_text(encoding="utf-8"))
     if contract.app_id != "pipeline" or set(contract.components) != {"producer", "processor"}:
         raise ValueError("Example contract must describe the pipeline producer and processor")
-    # 示例工厂拥有进程控制权，核心只接收观测适配器；生命周期清理也由这里统一负责。
+    # 示例工厂拥有进程控制权，核心提供查询接口；生命周期清理也由这里统一负责。
     runtime = PipelineRuntime(config.data_dir)
-    app = create_core_app(config, complete=complete, observer=PipelineObserver(runtime))
+    app = create_core_app(config)
     app.state.runtime = runtime
 
     @asynccontextmanager
@@ -66,9 +67,16 @@ def create_app(config: Config | None = None, complete=None, contract_file: Path 
             Yields:
                 None: 进入时让服务正常运行，退出时执行本会话的进程清理。
         """
+        halt = Event()
+        watcher = Thread(
+            target=monitor, args=(runtime, PipelineObserver(runtime), store, halt),
+        )
+        watcher.start()
         try:
             yield
         finally:
+            halt.set()
+            watcher.join()
             runtime.stop()
 
     router = APIRouter(prefix="/demo", tags=["pipeline example"], lifespan=lifespan)

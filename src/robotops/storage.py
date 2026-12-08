@@ -152,6 +152,12 @@ class Store:
                     execution_id TEXT NOT NULL REFERENCES executions,
                     process_name TEXT NOT NULL, exit_code INTEGER NOT NULL, log_end INTEGER NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS console_events (
+                    incident_id TEXT PRIMARY KEY REFERENCES incidents,
+                    execution_id TEXT NOT NULL REFERENCES executions,
+                    pattern TEXT NOT NULL, log_offset INTEGER NOT NULL,
+                    UNIQUE(execution_id, pattern)
+                );
                 CREATE TABLE IF NOT EXISTS launch_restarts (
                     incident_id TEXT PRIMARY KEY REFERENCES execution_exits,
                     execution_id TEXT NOT NULL UNIQUE REFERENCES executions,
@@ -166,6 +172,9 @@ class Store:
             """)
             if not any(col["name"] == "topic_acceptance" for col in db.execute("PRAGMA table_info(launch_restarts)")):
                 db.execute("ALTER TABLE launch_restarts ADD COLUMN topic_acceptance TEXT")
+
+            if not any(col["name"] == "body" for col in db.execute("PRAGMA table_info(evidence)")):
+                db.execute("ALTER TABLE evidence ADD COLUMN body BLOB")
 
     @contextmanager
     def connection(self):
@@ -292,13 +301,15 @@ class Store:
             )
         return incident_id
 
-    def interrupt_ros_fact_runs(self, app_id: str) -> None:
+    def interrupt_automatic_runs(self, app_id: str) -> None:
         """Reconcile interrupted work after taking the app's exclusive worker lock."""
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             active = db.execute(
-                "SELECT r.id, r.incident_id FROM runs r JOIN ros_fact_tasks t ON t.run_id=r.id "
-                "JOIN incidents i ON i.id=r.incident_id WHERE i.app_id=? AND r.state='RUNNING'",
+                "SELECT r.id, r.incident_id FROM runs r JOIN incidents i ON i.id=r.incident_id "
+                "WHERE i.app_id=? AND r.state='RUNNING' AND ("
+                "EXISTS(SELECT 1 FROM ros_fact_tasks t WHERE t.run_id=r.id) OR "
+                "EXISTS(SELECT 1 FROM console_events c WHERE c.incident_id=i.id))",
                 (app_id,),
             ).fetchall()
             for row in active:
@@ -310,12 +321,13 @@ class Store:
                     "UPDATE incidents SET state='NEEDS_HUMAN' WHERE id=?", (row["incident_id"],),
                 )
 
-    def queued_ros_fact_incidents(self, app_id: str, *, limit: int = -1) -> list[str]:
+    def queued_automatic_incidents(self, app_id: str, *, limit: int = -1) -> list[str]:
         """Find imported observations whose automatic investigations have not started."""
         with self.connection() as db:
             return [row[0] for row in db.execute(
-                "SELECT t.incident_id FROM ros_fact_tasks t JOIN incidents i ON i.id=t.incident_id "
-                "WHERE i.app_id=? AND i.state='OPEN' AND t.run_id IS NULL ORDER BY t.rowid LIMIT ?",
+                "SELECT i.id FROM incidents i WHERE i.app_id=? AND i.state='OPEN' AND ("
+                "EXISTS(SELECT 1 FROM ros_fact_tasks t WHERE t.incident_id=i.id AND t.run_id IS NULL) OR "
+                "EXISTS(SELECT 1 FROM console_events c WHERE c.incident_id=i.id)) ORDER BY i.rowid LIMIT ?",
                 (app_id, limit),
             )]
 
@@ -564,6 +576,46 @@ class Store:
             )
         return incident_id
 
+    def record_console_error(self, execution_id: str, pattern: str, log_offset: int) -> str:
+        """
+            为一次执行中的控制台错误创建事件，并记录日志位置。
+
+            同一执行实例内同一规则只保留一条事件；进程重启后执行实例不同，
+            可以重新建事件。重复调用返回已有事件，不重复插入。
+
+            Args:
+                execution_id: 本次执行的唯一编号。
+                pattern: 操作员配置的字面量规则。
+                log_offset: 命中的日志片段在文件中的结束字节位置。
+
+            Returns:
+                str: 新事件或已有事件的编号。
+        """
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            app = db.execute("SELECT app_id FROM executions WHERE id=?", (execution_id,)).fetchone()
+            if app is None:
+                raise KeyError("Execution not found")
+            existing = db.execute(
+                "SELECT incident_id FROM console_events WHERE execution_id=? AND pattern=?",
+                (execution_id, pattern),
+            ).fetchone()
+            if existing is not None:
+                return existing["incident_id"]
+            incident_id = self._insert_incident(
+                db, IncidentCreate(
+                    app_id=app["app_id"],
+                    symptom=f"控制台出现错误：{pattern[:200]}",
+                    source="detector",
+                ), utc_now(),
+            )
+            db.execute(
+                "INSERT INTO console_events (incident_id, execution_id, pattern, log_offset) "
+                "VALUES (?, ?, ?, ?)",
+                (incident_id, execution_id, pattern, log_offset),
+            )
+        return incident_id
+
     def execution_logs(
         self, incident_id: str, keyword: str = "", limit: int = 30, since: datetime | None = None,
     ) -> dict:
@@ -581,8 +633,15 @@ class Store:
         """
         with self.connection() as db:
             record = db.execute(
-                "SELECT i.created_at, e.execution_id, e.process_name, e.log_end FROM incidents i "
-                "LEFT JOIN execution_exits e ON e.incident_id=i.id WHERE i.id=?",
+                "SELECT i.created_at, "
+                "COALESCE(e.execution_id, c.execution_id) AS execution_id, "
+                "COALESCE(e.process_name, 'console') AS process_name, "
+                "COALESCE(e.log_end, c.log_offset) AS log_end, "
+                "c.pattern AS pattern "
+                "FROM incidents i "
+                "LEFT JOIN execution_exits e ON e.incident_id=i.id "
+                "LEFT JOIN console_events c ON c.incident_id=i.id "
+                "WHERE i.id=?",
                 (incident_id,),
             ).fetchone()
         if record is None:
@@ -602,18 +661,24 @@ class Store:
                 log.seek(max(0, start - 1))
                 fragment = log.read(end - max(0, start - 1))
             if start:
-                # 首字节用于判断是否落在行边界；残缺行可能误导关键词匹配。
-                fragment = fragment[1:] if fragment.startswith(b"\n") else fragment.partition(b"\n")[2]
+                # 控制台事件可能命中超长行，应保留可读片段供回查。
+                if record["pattern"] is not None or fragment.startswith(b"\n"):
+                    fragment = fragment[1:]
+                else:
+                    fragment = fragment.partition(b"\n")[2]
             needle = keyword.casefold()
             lines = [
                 line for line in fragment.decode(errors="replace").splitlines()
                 if needle in line.casefold()
             ]
-        return {
+        result = {
             "source": "captured_console", "runtime_id": record["execution_id"],
             "process_name": record["process_name"], "captured_at": observed_at,
             "lines": lines[-limit:], "truncated": within_range and bool(start or len(lines) > limit),
         }
+        if record["pattern"] is not None:
+            result["pattern"] = record["pattern"]
+        return result
 
     def incident(self, incident_id: str):
         """
@@ -647,6 +712,16 @@ class Store:
                 "SELECT execution_id, process_name, exit_code, log_end "
                 "FROM execution_exits WHERE incident_id=?", (incident_id,),
             ).fetchone()
+            console_event = db.execute(
+                "SELECT execution_id, pattern, log_offset FROM console_events WHERE incident_id=?",
+                (incident_id,),
+            ).fetchone()
+            console_run = None
+            if console_event is not None:
+                console_run = db.execute(
+                    "SELECT id, state FROM runs WHERE incident_id=? ORDER BY rowid DESC LIMIT 1",
+                    (incident_id,),
+                ).fetchone()
             launch_restart = None
             if execution_exit is not None:
                 launch_restart = db.execute(
@@ -670,6 +745,10 @@ class Store:
             }
         if execution_exit is not None:
             result["execution_exit"] = dict(execution_exit)
+        if console_event is not None:
+            result["console_event"] = dict(console_event)
+            result["automatic_run_id"] = console_run["id"] if console_run else None
+            result["automatic_task_state"] = console_run["state"] if console_run else "QUEUED"
         if launch_restart is not None:
             restart = dict(launch_restart)
             acceptance = restart.pop("topic_acceptance")
@@ -727,7 +806,10 @@ class Store:
                     "UPDATE ros_fact_tasks SET run_id=? WHERE incident_id=? AND run_id IS NULL",
                     (run_id, incident_id),
                 )
-                if claimed.rowcount != 1:
+                if claimed.rowcount != 1 and not db.execute(
+                    "SELECT 1 FROM console_events c JOIN incidents i ON i.id=c.incident_id "
+                    "WHERE i.id=? AND i.state='OPEN'", (incident_id,),
+                ).fetchone():
                     raise ConflictError("Automatic investigation task already claimed or missing")
             # 和运行插入同事务提交；插入冲突时回滚，事件不会被误标为调查中。
             db.execute(
@@ -736,7 +818,7 @@ class Store:
             )
         return run_id
 
-    def finish_run(self, run_id: str, report=None, error: str | None = None):
+    def finish_run(self, run_id: str, report=None, error: str | None = None, *, recovery_verified=False):
         """
             提交调查结果，同时更新运行记录和所属事件的业务状态。
 
@@ -761,6 +843,10 @@ class Store:
             raise ValueError("Investigation error must not be empty")
         state = "FAILED" if error else "COMPLETED"
         incident_state = "PROPOSED" if report and report["status"] == "proposed" else "NEEDS_HUMAN"
+        if recovery_verified and state != "COMPLETED":
+            raise ValueError("A verified recovery requires a completed report")
+        if recovery_verified:
+            incident_state = "RESOLVED"
         with self.connection() as db:
             updated = db.execute(
                 "UPDATE runs SET state=?, finished_at=?, report=?, error=? "
@@ -803,10 +889,10 @@ class Store:
 
     def save_evidence(self, run_id: str, tool: str, raw: dict):
         """
-            保存工具原始结果，返回新证据 ID；不会覆盖已有证据文件。
+            保存工具原始结果并返回证据 ID，小型结构化观测随索引一次提交。
 
             run_id 决定证据归属，tool 记录来源，raw 应为 JSON 可序列化字典。
-            先独占写文件再登记哈希，落库失败可能留下无索引文件，但不会发布缺失正文
+            文件型证据先独占写文件再登记哈希。落库失败可能留下无索引文件，但不会发布缺失正文
             的新索引；该顺序不等于文件系统与 SQLite 之间具有原子提交能力。
 
             Args:
@@ -828,14 +914,16 @@ class Store:
         evidence_id = f"ev-{uuid4().hex}"
         # 拒绝非有限值，避免把 NaN/Infinity 当成正常观测或写出难以跨实现重放的证据。
         body = json.dumps(raw, ensure_ascii=False, allow_nan=False).encode()
-        if write_file:
+        inline = write_file and tool in {"inspect_process", "query_metrics", "inspect_ros_topic", "pipeline_recovery"}
+        if write_file and not inline:
             path = self.root / "evidence" / f"{evidence_id}.json"
             # 先保存正文，再发布可以回读的证据索引。
             with path.open("xb") as output:
                 output.write(body)
         with self.connection() as db:
             db.execute(
-                "INSERT INTO evidence VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO evidence (id, incident_id, run_id, tool, observed_at, sha256, body) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (
                     evidence_id,
                     incident_id,
@@ -843,6 +931,7 @@ class Store:
                     tool,
                     utc_now(),
                     hashlib.sha256(body).hexdigest(),
+                    body if inline else None,
                 ),
             )
         return evidence_id
@@ -878,7 +967,9 @@ class Store:
         # 用已匹配的数据库 ID 构造文件名，不直接把调用者提供的字符串作为文件路径。
         path = self.evidence_path(row["id"])
         try:
-            body = path.read_bytes()
+            body = row.get("body")
+            if body is None:
+                body = path.read_bytes()
         except FileNotFoundError:
             if row["tool"] != ROS_TOPIC_EVIDENCE:
                 raise
@@ -892,7 +983,7 @@ class Store:
             body = json.dumps(raw, ensure_ascii=False, allow_nan=False).encode()
         if hashlib.sha256(body).hexdigest() != row["sha256"]:
             raise ValueError("Evidence integrity check failed")
-        return {**row, "raw": json.loads(body)}
+        return {**{key: value for key, value in row.items() if key != "body"}, "raw": json.loads(body)}
 
     def evidence_ids(self, run_id: str):
         """

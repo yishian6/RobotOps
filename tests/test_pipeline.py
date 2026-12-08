@@ -5,12 +5,48 @@
 import json
 import subprocess
 import sys
+from time import monotonic, sleep
 
+import pytest
 from fastapi.testclient import TestClient
 from robotops_examples.pipeline.app import create_app
 from robotops_examples.pipeline.runtime import process_info
 
 from robotops.config import Config
+
+
+@pytest.mark.parametrize(("fault", "expected", "state"), [
+    ("processing_stalled", "processor_stalled", "RESOLVED"),
+    ("processor_exit", "processor_exited", "RESOLVED"),
+    ("input_stopped", "upstream_silent", "PROPOSED"),
+])
+def test_demo_automatically_detects_and_recovers_owned_process(tmp_path, fault, expected, state):
+    app = create_app(Config(data_dir=tmp_path))
+    with TestClient(app) as client:
+        initial = client.post("/demo/start").raise_for_status().json()
+        original = initial["components"]["processor"]["telemetry"]["instance_id"]
+        client.post("/demo/fault", json={"mode": fault}).raise_for_status()
+        deadline = monotonic() + 9
+        while monotonic() < deadline:
+            incidents = client.get("/incidents").json()
+            if incidents and incidents[0]["state"] == state:
+                break
+            sleep(0.1)
+        assert len(incidents) == 1
+        incident, = incidents
+        assert incident["symptom"] == expected and incident["state"] == state
+        latest = client.get("/demo").json()["components"]["processor"]["telemetry"]
+        assert (latest["instance_id"] != original) == (state == "RESOLVED")
+        store = app.state.store
+        with store.connection() as db:
+            row, = db.execute("SELECT id, run_id, body FROM evidence WHERE tool='pipeline_recovery'").fetchall()
+        assert row["body"]
+        receipt = store.read_evidence(row["run_id"], row["id"])["raw"]["data"]
+        if state == "RESOLVED":
+            assert receipt["state"] == "passed" and receipt["verified_output_hz"] > 0
+        else:
+            assert receipt["state"] == "not_attempted"
+        assert not list((tmp_path / "evidence").glob("*.json"))
 
 
 def test_real_demo_faults_and_tools():
@@ -45,7 +81,7 @@ def test_real_demo_faults_and_tools():
 
 def test_demo_api_shuts_down_owned_children(tmp_path):
     """
-        验证重复启动、非法故障参数和组件退出，并确认服务关闭后回收其子进程。
+        验证重复启动、非法故障参数，并确认服务关闭后回收其子进程。
 
         Args:
             tmp_path: pytest 提供的独立临时目录，隔离本用例的数据库、证据和文件资源。
@@ -60,8 +96,6 @@ def test_demo_api_shuts_down_owned_children(tmp_path):
         pids = [item["process"]["pid"] for item in started.json()["components"].values()]
         assert client.post("/demo/start").status_code == 409
         assert client.post("/demo/fault", json={"mode": "unsupported"}).status_code == 422
-        assert client.post("/demo/fault", json={"mode": "processor_exit"}).status_code == 200
-        assert not client.get("/demo").json()["components"]["processor"]["process"]["alive"]
     assert not any(process_info(pid)["alive"] for pid in pids)
 
 

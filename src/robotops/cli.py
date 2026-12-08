@@ -53,6 +53,10 @@ def main():
     )
     run.add_argument("--verify-topic", help="Verify fresh messages on this ROS 1 output after restart")
     run.add_argument("--ros-facts-bin", type=Path, help="Path to the ROS 1 collector for Topic verification")
+    run.add_argument(
+        "--error-pattern", action="append", default=[], metavar="TEXT",
+        help="Create an incident when this literal appears in stdout/stderr (case-insensitive)",
+    )
     run.add_argument("app_id")
     run.add_argument("argv", nargs=argparse.REMAINDER)
     args = parser.parse_args()
@@ -108,7 +112,7 @@ def main():
             return run_application(
                 Store(Config.load().data_dir), args.app_id, args.argv,
                 restart_on_exit=args.restart_on_exit, verify_topic=args.verify_topic,
-                ros_facts_bin=args.ros_facts_bin,
+                ros_facts_bin=args.ros_facts_bin, error_patterns=args.error_pattern,
             )
         except ValueError as exc:
             run.error(str(exc))
