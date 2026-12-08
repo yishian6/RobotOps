@@ -22,14 +22,12 @@ from robotops_examples.pipeline.runtime import PipelineRuntime
 
 from robotops.agent.client import DeepSeekClient, _reported_usage
 from robotops.agent.context import ContextSnapshots
-from robotops.agent.workflow import INVESTIGATION_MODES, InvestigationMode, investigate
+from robotops.agent.workflow import investigate
 from robotops.config import Config, ContextWindow
 from robotops.models import ApplicationContract, DiagnosticReport, IncidentCreate, utc_now
 from robotops.storage import Store
 
 CHECKS = ("status", "cause", "evidence", "action", "no_tool_errors")
-M1_ROUTES = {"processing_stalled": {"application", "system"}, "processor_exit": {"system"}}
-
 # 每个故障的验收条件：期望报告状态、原因关键词、必须引用的观测来源、动作边界。
 # 关键词只是可复核的弱检查；真实结果仍需查看报告正文与证据原文。
 SCENARIOS = {
@@ -367,7 +365,6 @@ def _usage(events) -> tuple[dict, dict]:
 
 def run_once(
     mode: str, strategy: str, provider: str, config: Config | None,
-    investigation_mode: InvestigationMode = "single",
 ) -> dict:
     """
         启动真实进程、注入指定故障、执行一次调查并评分，退出时清理全部子进程。
@@ -377,13 +374,10 @@ def run_once(
             strategy: full、rolling 或 evidence 上下文策略。
             provider: scripted 或 deepseek；仅 deepseek 产生真实模型调用。
             config (Config | None): deepseek 模式的配置；scripted 模式可为 None。
-            investigation_mode: 单 Agent 或层级式调查，配对比较时使用相同故障和策略。
 
         Returns:
             dict: 单次运行的状态、检查项、Token、耗时及失败信息。
     """
-    if provider == "scripted" and investigation_mode != "single":
-        raise ValueError("The scripted benchmark only supports the single-agent protocol")
     scenario = SCENARIOS[mode]
     with tempfile.TemporaryDirectory(prefix="robotops-e2e-") as temporary:
         root = Path(temporary)
@@ -410,8 +404,6 @@ def run_once(
                 complete,
                 "scripted-model" if provider == "scripted" else config.model,
                 context_strategy=strategy,
-                mode=investigation_mode,
-                branch_timeout_seconds=config.branch_timeout_seconds if config else Config.branch_timeout_seconds,
                 context_window=config.context_window if config else ContextWindow(),
             )
         finally:
@@ -429,19 +421,10 @@ def run_once(
             # 已保存输入但未收到响应的尝试属于缺失，不能让部分实报小计冒充本次总消耗。
             missing = {key: count + snapshots - model_calls for key, count in missing.items()}
         initial_prompt = next((event for event in events if event["type"] == "prompt"), {})
-        branches = [event for event in events if event["type"] == "branch_finished"]
-        roles = {event["agent_role"] for event in branches}
-        expected_roles = M1_ROUTES.get(mode) if investigation_mode == "supervised" else None
-        confirmed_exit = any(
-            event["type"] == "tool" and event["tool"] == "dispatch_investigation"
-            and event["result"].get("confirmed_exit")
-            for event in events
-        )
         checks = score_run(store, run, scenario)
         return {
             "scenario": mode,
             "strategy": strategy,
-            "investigation_mode": investigation_mode,
             "provider": provider,
             "state": run.get("state"),
             "error": run.get("error"),
@@ -463,16 +446,6 @@ def run_once(
             "role_prompt_sha256": initial_prompt.get("role_prompt_sha256"),
             **usage,
             "missing_usage": missing,
-            "branches": [{"role": event["agent_role"], "status": event["status"]} for event in branches],
-            "expected_roles": sorted(expected_roles) if expected_roles is not None else None,
-            "confirmed_exit": confirmed_exit,
-            "routing_passed": (
-                roles == expected_roles and (
-                    confirmed_exit if mode == "processor_exit"
-                    else all(event["status"] == "complete" for event in branches)
-                )
-                if expected_roles is not None else None
-            ),
             "elapsed_seconds": round(elapsed, 2),
         }
 
@@ -489,9 +462,9 @@ def summarize(results: list[dict]) -> list[dict]:
     """
     groups = {}
     for row in results:
-        groups.setdefault((row["scenario"], row["strategy"], row["investigation_mode"]), []).append(row)
+        groups.setdefault((row["scenario"], row["strategy"]), []).append(row)
     summary = []
-    for (scenario, strategy, investigation_mode), rows in sorted(groups.items()):
+    for (scenario, strategy), rows in sorted(groups.items()):
         known_tokens = {
             key: [row[key] for row in rows if row[key] is not None and not row["missing_usage"][key]]
             for key in ("prompt_tokens", "completion_tokens")
@@ -500,7 +473,6 @@ def summarize(results: list[dict]) -> list[dict]:
             {
                 "scenario": scenario,
                 "strategy": strategy,
-                "investigation_mode": investigation_mode,
                 "runs": len(rows),
                 "pass_rate": round(sum(row["passed"] for row in rows) / len(rows), 3),
                 "checks": {
@@ -519,7 +491,6 @@ def summarize(results: list[dict]) -> list[dict]:
 
 def evaluate(
     provider: str, scenarios: list[str], strategies: list[str], repeats: int,
-    investigation_modes: tuple[InvestigationMode, ...] = ("single",),
 ) -> dict:
     """
         执行完整评测矩阵并返回机器可读结果，调用方负责打印或保存。
@@ -529,7 +500,6 @@ def evaluate(
             scenarios: 要运行的 SCENARIOS 键列表。
             strategies: 上下文策略列表。
             repeats: 每个场景/策略的重复次数；真实模型评测建议至少 2 次。
-            investigation_modes: 每个场景使用的调查模式，默认沿用单 Agent 基线。
 
         Returns:
             dict: 含逐次结果、聚合表、真实调用计数与生成时间的评测报告。
@@ -539,9 +509,7 @@ def evaluate(
     for scenario in scenarios:
         for strategy in strategies:
             for _ in range(repeats):
-                # 同一次重复交替运行所选调查模式，减少执行时间和缓存状态的顺序差异。
-                for investigation_mode in investigation_modes:
-                    results.append(run_once(scenario, strategy, provider, config, investigation_mode))
+                results.append(run_once(scenario, strategy, provider, config))
     return {
         "measurement": "end_to_end_real_pipeline",
         "provider": provider,
@@ -571,8 +539,8 @@ def format_markdown(result: dict) -> str:
         f"provider: {result['provider']}；真实模型调用: {result['real_model_calls']}；"
         "关键词检查不能替代人工评审。",
         "",
-        "| 场景 | 策略 | 调查模式 | 次数 | 通过率 | 输入 Token | 输出 Token | 平均耗时(s) | 检查项 |",
-        "|---|---|---|---|---|---|---|---|---|",
+        "| 场景 | 策略 | 次数 | 通过率 | 输入 Token | 输出 Token | 平均耗时(s) | 检查项 |",
+        "|---|---|---|---|---|---|---|---|",
     ]
     for row in result["summary"]:
         checks = " ".join(f"{key}={value:.2f}" for key, value in row["checks"].items())
@@ -581,7 +549,7 @@ def format_markdown(result: dict) -> str:
             for key in ("mean_prompt_tokens", "mean_completion_tokens")
         )
         lines.append(
-            f"| {row['scenario']} | {row['strategy']} | {row['investigation_mode']} | {row['runs']} | "
+            f"| {row['scenario']} | {row['strategy']} | {row['runs']} | "
             f"{row['pass_rate']:.2f} | {prompt} | {completion} | {row['mean_elapsed_seconds']:.1f} | {checks} |"
         )
     return "\n".join(lines)
@@ -601,43 +569,37 @@ def main(argv=None) -> int:
     parser.add_argument("--provider", choices=("scripted", "deepseek"), default="scripted")
     parser.add_argument("--scenarios", help="all 或逗号分隔的场景名")
     parser.add_argument("--strategies")
-    parser.add_argument("--modes", help="逗号分隔的 single,supervised 调查模式")
     parser.add_argument("--repeats", type=int)
     parser.add_argument("--plan", action="store_true", help="只预览评测矩阵，不读取模型配置或开始调查")
     parser.add_argument("--output", type=Path, help="可选 JSON 结果路径")
     args = parser.parse_args(argv)
     # 显式选择真实模型后还须给出矩阵范围，防止直接沿用离线自检的全量默认值。
     if args.provider == "deepseek" and not args.plan and any(
-        value is None for value in (args.scenarios, args.strategies, args.modes, args.repeats)
+        value is None for value in (args.scenarios, args.strategies, args.repeats)
     ):
-        parser.error("paid runs require --scenarios, --strategies, --modes and --repeats; preview with --plan")
+        parser.error("paid runs require --scenarios, --strategies and --repeats; preview with --plan")
     scenarios = list(SCENARIOS) if args.scenarios in (None, "all") else args.scenarios.split(",")
     strategies = ["evidence", "full"] if args.strategies is None else args.strategies.split(",")
-    modes = ("single",) if args.modes is None else tuple(args.modes.split(","))
     repeats = 1 if args.repeats is None else args.repeats
     if not set(scenarios) <= set(SCENARIOS) or len(set(scenarios)) != len(scenarios):
         parser.error("scenarios must be a unique list of known cases, or all")
     if not set(strategies) <= {"full", "rolling", "evidence"} or len(set(strategies)) != len(strategies):
         parser.error("strategies must be a unique list drawn from full, rolling, evidence")
-    if not set(modes) <= set(INVESTIGATION_MODES) or len(set(modes)) != len(modes):
-        parser.error("modes must be a unique list drawn from single, supervised")
-    if args.provider == "scripted" and modes != ("single",):
-        parser.error("the scripted benchmark only supports single mode")
     if repeats < 1:
         parser.error("repeats must be positive")
     if args.plan:
         # 调查内模型可能多轮调用，矩阵大小不能作为模型请求数或费用上限。
         print(json.dumps({
             "provider": args.provider, "scenarios": scenarios, "strategies": strategies,
-            "modes": modes, "repeats": repeats,
-            "planned_investigations": len(scenarios) * len(strategies) * len(modes) * repeats,
+            "repeats": repeats,
+            "planned_investigations": len(scenarios) * len(strategies) * repeats,
             "real_model_calls": 0,
         }, ensure_ascii=False, indent=2))
         return 0
     if args.provider == "deepseek" and not Config.load().api_key:
         print("DEEPSEEK_API_KEY is not set; use --provider scripted for a harness self-check")
         return 2
-    result = evaluate(args.provider, scenarios, strategies, repeats, modes)
+    result = evaluate(args.provider, scenarios, strategies, repeats)
     print(format_markdown(result))
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)

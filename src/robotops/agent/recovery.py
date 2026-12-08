@@ -10,7 +10,7 @@ from ..models import DiagnosticReport
 from ..observations import compact_model_observation, log_rows_key
 from ..tools import DIRECT_OBSERVATION_TOOLS, EvidenceView
 
-OPTIONAL_TOOLS = {"update_working_memory", "dispatch_investigation"}
+OPTIONAL_TOOLS = {"update_working_memory"}
 MAX_STALLED_ROUNDS = 3
 _QUERY_TIMESTAMPS = {"observed_at", "window_start", "window_end", "elapsed_seconds", "heartbeat_at"}
 
@@ -72,11 +72,10 @@ class InvestigationRecovery:
         self.failed_tool: str | None = None
         self.stalled_rounds = 0
         self.observations: set[bytes] = set()
-        self.cited_log_rows: set[bytes] = set()
         self.read_evidence = read_evidence
         self.observations.update(self._referenced_signatures(initial_evidence_ids))
 
-    def _referenced_signatures(self, references, *, from_findings: bool = False) -> set[bytes]:
+    def _referenced_signatures(self, references) -> set[bytes]:
         signatures = set()
         for evidence_id in references:
             try:
@@ -84,28 +83,14 @@ class InvestigationRecovery:
             except (OSError, KeyError, ValueError):
                 # A reference without readable content cannot establish new progress.
                 continue
-            observed = _evidence_signatures(entry)
-            if from_findings and entry["tool"] == "search_logs":
-                # A branch finding cites a log without delivering its rows to the receiving agent.
-                new_rows = observed - self.observations - self.cited_log_rows
-                if new_rows:
-                    self.cited_log_rows.update(new_rows)
-                    signatures.add(hashlib.sha256(b"cited log rows:" + min(new_rows)).digest())
-            else:
-                signatures.update(observed)
+            signatures.update(_evidence_signatures(entry))
         return signatures
 
     def record_progress(self, tool: str, result: dict) -> bool:
         """Count meaningful results once, independently of freshly assigned evidence IDs."""
         if result.get("status") != "ok":
             return False
-        if tool == "dispatch_investigation":
-            references = {
-                evidence_id for finding in result.get("findings", [])
-                for key in ("support_ids", "contradict_ids") for evidence_id in finding.get(key, [])
-            }
-            signatures = self._referenced_signatures(references, from_findings=True)
-        elif isinstance(result, EvidenceView) or tool == "read_evidence":
+        if isinstance(result, EvidenceView) or tool == "read_evidence":
             observation = result.observation if isinstance(result, EvidenceView) else result
             signatures = _evidence_signatures(observation)
         else:

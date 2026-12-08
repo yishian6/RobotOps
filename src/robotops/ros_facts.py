@@ -129,7 +129,7 @@ def investigate_fact(
             context_window=config.context_window,
         )
     except ConflictError:
-        # A manual investigation can already own the event.
+        # The queued event was already claimed or is no longer eligible.
         return None
 
 
@@ -166,7 +166,7 @@ def watch_facts(
             bind_fact_socket(listener, path)
             try:
                 path.chmod(0o600)
-                store.interrupt_ros_fact_runs(app_id)
+                store.interrupt_automatic_runs(app_id)
                 listener.settimeout(REPLAY_INTERVAL_SECONDS)
                 with ThreadPoolExecutor(max_workers=2) as worker:
                     active = None
@@ -193,7 +193,7 @@ def watch_facts(
                         # Keep at most one investigation in memory. Never push the entire backlog
                         # into an executor queue or wait for it before listening for datagrams.
                         if active is None and monotonic() >= retry_at:
-                            queued = store.queued_ros_fact_incidents(app_id, limit=1)
+                            queued = store.queued_automatic_incidents(app_id, limit=1)
                             if queued:
                                 active = worker.submit(run_and_print, queued[0])
                         try:

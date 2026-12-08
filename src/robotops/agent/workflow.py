@@ -3,27 +3,27 @@
 import re
 from datetime import datetime
 from functools import partial
-from typing import Literal, get_args
 
 from pydantic import ValidationError
 
-from ..config import Config, ContextWindow
+from ..config import ContextWindow
 from ..models import DiagnosticReport
 from ..observations import ObservationSource
 from ..retrieval import CaseLibrary
 from ..storage import Store
-from ..tools import DIRECT_OBSERVATION_TOOLS, ToolGateway, tool_definitions
+from ..tools import (
+    CONFIRMABLE_OBSERVATION_TOOLS,
+    DIRECT_OBSERVATION_TOOLS,
+    ToolGateway,
+    tool_definitions,
+)
 from .client import ModelError
 from .context import ContextSnapshots, Strategy
 from .graph import DEFAULT_MAX_MODEL_CALLS, InvestigationGraph, ModelCallBudget
 from .memory import MemoryStore
 from .prompt_loader import InvestigationPrompt, investigation_messages, load_investigation_prompt
 from .skills import load_incident_skill
-from .supervision import RolePrompts, Supervision, load_role_prompts
 
-InvestigationMode = Literal["single", "supervised"]
-INVESTIGATION_MODES = get_args(InvestigationMode)
-DEFAULT_API_MODE: InvestigationMode = "single"
 SUBMIT_REPORT = "submit_report"
 _REPORT_INSTRUCTION = (
     "先查能区分故障假设的现场观测。初始消息已有应用契约。历史案例和工作记忆按需使用。"
@@ -138,12 +138,16 @@ def _validate_report(
     for hypothesis in validated.hypotheses:
         if hypothesis.assessment == "unverified":
             continue
+        # 静默、退出这类触发观测只能证明"现象存在"，不能证明"原因成立"。
         if not any(
-            item["tool"] not in {"retrieve_cases", "get_application_contract"}
+            item["tool"] in CONFIRMABLE_OBSERVATION_TOOLS
             and item["raw"].get("status") == "ok"
             for item in (observations[eid] for eid in hypothesis.evidence_ids)
         ):
-            raise ModelError("A confirmed hypothesis requires current observation evidence")
+            raise ModelError(
+                "A confirmed hypothesis requires a live probe observation, "
+                "not a silence or exit record"
+            )
     action = validated.recommended_action
     if action.target and action.target not in components:
         raise ModelError("Model suggested a target outside the application contract")
@@ -183,10 +187,7 @@ def investigate(
     model_name: str,
     prompt: InvestigationPrompt | None = None,
     context_strategy: Strategy = "evidence",
-    mode: InvestigationMode = DEFAULT_API_MODE,
-    role_prompts: RolePrompts | None = None,
     *,
-    branch_timeout_seconds: float = Config.branch_timeout_seconds,
     automatic: bool = False,
     max_model_calls: int = DEFAULT_MAX_MODEL_CALLS,
     context_window: ContextWindow = ContextWindow(),
@@ -200,15 +201,10 @@ def investigate(
     incident = store.incident(incident_id)
     acceptance = incident.get("launch_restart", {}).get("topic_acceptance", {})
     contract = store.contract(incident["app_id"])
-    if mode not in INVESTIGATION_MODES:
-        raise ValueError("Unknown investigation mode")
     if type(max_model_calls) is not int or max_model_calls < 1:
         raise ValueError("Model-call budget must be a positive integer")
     report_instruction = _REPORT_INSTRUCTION
-    if mode == "supervised":
-        role_prompts = role_prompts or load_role_prompts()
-        report_instruction += "\n" + role_prompts.supervisor
-    if automatic:
+    if "ros_fact" in incident:
         report_instruction += "\n报告须引用触发调查的 Topic 观测。未观测到根因时如实列出缺少的现场信息。"
     prompt = prompt or load_investigation_prompt()
     run_id = store.start_run(incident_id, model_name, automatic=automatic)
@@ -223,14 +219,9 @@ def investigate(
         )
         incident, evidence_id = _with_trigger_evidence(store, run_id, incident)
         initial_evidence = (evidence_id,) if evidence_id is not None else ()
-        # With only the fully supplied ROS trigger and no applicable cases, no tool can add evidence.
-        trigger_only = (
-            automatic and observer is None and evidence_id is not None and mode == "single"
-            and prompt.version != "investigation/v1"
-            and not CaseLibrary(store).has_applicable_cases(contract)
-        )
+        ros_event = evidence_id is not None
         model_contract = contract
-        if trigger_only:
+        if ros_event and observer is None and prompt.version != "investigation/v1":
             # Input-rate requirements do not describe this output Topic observation.
             health = contract.get("health", {}).copy()
             health.pop("min_input_hz", None)
@@ -254,29 +245,23 @@ def investigate(
                 "parameters": DiagnosticReport.model_json_schema(),
             },
         }
-        if mode == "supervised":
-            supervision = Supervision(
-                gateway, incident, contract, role_prompts, graph.run,
-                branch_timeout_seconds=branch_timeout_seconds,
-            )
-            tools, execute, role = supervision.tools, supervision.execute, "supervisor"
-            visible_evidence = supervision.main.evidence_ids
-            visible_evidence.update(initial_evidence)
-            metadata = {**metadata, **supervision.metadata}
-        else:
-            tools, execute, role = tool_definitions(), gateway.execute, "single"
-            visible_evidence = None
+        tools, execute, role = tool_definitions(), gateway.execute, "single"
+        visible_evidence = None
 
         # 初始任务已经携带契约。保留显式 v1 基线用于既有的对照运行。
         omitted = set()
         if prompt.version != "investigation/v1":
             omitted.add("get_application_contract")
-            if mode == "single" and max_model_calls <= DEFAULT_MAX_MODEL_CALLS:
+            if max_model_calls <= DEFAULT_MAX_MODEL_CALLS:
                 omitted.add("update_working_memory")
+        if not ros_event:
+            omitted.add("inspect_ros_topic")
         if automatic and observer is None:
             omitted.update(DIRECT_OBSERVATION_TOOLS)
-        if trigger_only:
-            omitted.update({"retrieve_cases", "read_evidence", "update_working_memory"})
+            if "console_event" in incident:
+                omitted.discard("search_logs")
+            if not CaseLibrary(store).has_applicable_cases(contract):
+                omitted.add("retrieve_cases")
         tools = [tool for tool in tools if tool["function"]["name"] not in omitted]
         report = graph.run(
             messages, [*tools, report_tool], execute,
@@ -285,7 +270,7 @@ def investigate(
                 visible_evidence=visible_evidence, required_evidence_id=evidence_id,
                 topic_recovery_passed=acceptance.get("state") == "PASSED",
             ),
-            memory.current, {"agent_role": role, "investigation_mode": mode}, metadata,
+            memory.current, {"agent_role": role, "investigation_mode": "single"}, metadata,
             final_tool=SUBMIT_REPORT, initial_evidence_ids=initial_evidence,
         )
         store.finish_run(run_id, report=report)

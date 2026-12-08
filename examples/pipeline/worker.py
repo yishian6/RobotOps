@@ -131,7 +131,7 @@ def run_worker(component: str, root: Path, instance_id: str, port: int):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as channel:
         if component == "processor":
             # 超时用于定期检查控制文件并刷新心跳，不把“没有收到样本”当作程序退出。
-            channel.bind(("127.0.0.1", 0))
+            channel.bind(("127.0.0.1", port))
             channel.settimeout(0.05)
             metrics["bound_port"] = channel.getsockname()[1]
         write_json(metrics_path, metrics)
@@ -178,7 +178,7 @@ def run_worker(component: str, root: Path, instance_id: str, port: int):
                 metrics["processing_started_at"] = now()
 
             metrics["processing_age_ms"] = (time.monotonic() - processing_start) * 1000
-            if controls.get("stall_processor", False):
+            if controls.get("stall_instance") == instance_id:
                 # 保留当前样本并持续心跳，真实形成“进程存活但输出停滞”的状态。
                 write_json(metrics_path, metrics)
                 time.sleep(0.05)

@@ -10,6 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from robotops.agent import prompt_loader as prompts
+from robotops.agent.workflow import investigate
 from robotops.api import create_app
 from robotops.config import Config
 
@@ -94,7 +95,7 @@ def test_selected_version_reaches_api_model_and_trace(candidate_prompt, tmp_path
             }
         }
 
-    with TestClient(create_app(settings, complete=complete)) as client:
+    with TestClient(create_app(settings)) as client:
         assert client.get("/health").json()["prompt"]["version"] == "investigation/v2"
         assert (
             client.post(
@@ -104,7 +105,7 @@ def test_selected_version_reaches_api_model_and_trace(candidate_prompt, tmp_path
             == 201
         )
         incident = client.post("/incidents", json={"app_id": "pipeline", "symptom": "test"}).json()
-        run = client.post(f"/incidents/{incident['id']}/investigate").json()
+        run = investigate(client.app.state.store, None, incident["id"], complete, "fixture", prompts.load_investigation_prompt(settings.prompt_version, settings.prompts_dir))
         assert run["state"] == "COMPLETED"
         snapshot = client.get(f"/runs/{run['id']}/trace").json()[0]
         assert snapshot["version"] == "investigation/v2"

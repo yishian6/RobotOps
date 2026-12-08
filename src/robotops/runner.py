@@ -24,6 +24,107 @@ from .storage import Store
 
 LAUNCH_STABILITY_SECONDS = 5
 MIN_TOPIC_WINDOW_MS = 5000
+MAX_ERROR_PATTERNS = 5
+MAX_ERROR_PATTERN_LENGTH = 200
+MAX_SCAN_LINE_BYTES = 16 * 1024
+
+
+def normalize_error_patterns(patterns: tuple[str, ...] | list[str]) -> tuple[str, ...]:
+    """
+        校验并去重控制台错误规则。
+
+        Args:
+            patterns: 操作员通过 --error-pattern 提供的字面量；不按正则解释。
+
+        Returns:
+            tuple[str, ...]: 去重后的原始规则，匹配时统一忽略大小写。
+
+        Raises:
+            ValueError: 规则为空、过长或超过数量上限。
+    """
+    normalized, seen = [], set()
+    for pattern in patterns:
+        if not isinstance(pattern, str):
+            raise ValueError("Console error patterns must be strings")
+        value = pattern.strip()
+        if not value or len(value) > MAX_ERROR_PATTERN_LENGTH or "\n" in value or "\r" in value:
+            raise ValueError(
+                f"Console error pattern must be 1-{MAX_ERROR_PATTERN_LENGTH} characters on one line"
+            )
+        folded = value.casefold()
+        if folded in seen:
+            continue
+        seen.add(folded)
+        normalized.append(value)
+    if len(normalized) > MAX_ERROR_PATTERNS:
+        raise ValueError(f"At most {MAX_ERROR_PATTERNS} console error patterns are supported")
+    return tuple(normalized)
+
+
+class ConsoleScanner:
+    """
+        按行扫描合并后的标准输出，返回命中的错误规则。
+
+        一次执行内同一规则只报告一次；规则按字面量、忽略大小写匹配。
+        超长行分段扫描，保留可能与下一段一起命中的末尾字节。
+    """
+
+    def __init__(self, patterns: tuple[str, ...]):
+        """
+            建立本次执行的扫描器。
+
+            Args:
+                patterns: 已校验的字面量规则；空元组时不匹配任何内容。
+
+            Returns:
+                None: 只保存规则、未完成行和已命中集合。
+        """
+        self._patterns = tuple((pattern, pattern.casefold()) for pattern in patterns)
+        self._matched: set[str] = set()
+        self._buffer = b""
+        # 每个折叠后的字符最多对应四个 UTF-8 字节，另留三个字节给不完整的字符。
+        self._overlap = 4 * max((len(folded) for _, folded in self._patterns), default=0) + 3
+        self._end = 0
+
+    def feed(self, data: bytes, end: int) -> list[tuple[str, int]]:
+        """返回新命中的规则及对应日志片段的结束字节位置。"""
+        if len(self._matched) == len(self._patterns):
+            return []
+        offset = end - len(data) - len(self._buffer)
+        *lines, self._buffer = (self._buffer + data).split(b"\n")
+        self._end = end
+        matches: list[tuple[str, int]] = []
+        for line in lines:
+            offset += len(line) + 1
+            matches.extend((pattern, offset) for pattern in self._scan(line))
+        if len(self._buffer) > MAX_SCAN_LINE_BYTES:
+            matches.extend((pattern, end) for pattern in self._scan(self._buffer))
+            self._buffer = self._buffer[-self._overlap:]
+        return matches
+
+    def finish(self) -> list[tuple[str, int]]:
+        """处理没有换行符的最后一行。"""
+        matches = [(pattern, self._end) for pattern in self._scan(self._buffer)]
+        self._buffer = b""
+        return matches
+
+    def _scan(self, raw: bytes) -> list[str]:
+        """
+            对一行做字面量匹配，并更新执行内去重集合。
+
+            Args:
+                raw: 单行原始字节。
+
+            Returns:
+                list[str]: 该行首次命中的规则。
+        """
+        line = raw.decode("utf-8", errors="replace").casefold()
+        matches = []
+        for pattern, folded in self._patterns:
+            if pattern not in self._matched and folded in line:
+                self._matched.add(pattern)
+                matches.append(pattern)
+        return matches
 
 
 def _topic_check(store: Store, app_id: str, topic: str, path: Path | None) -> tuple[str, dict]:
@@ -102,18 +203,22 @@ def _roslaunch_command(argv: list[str], event_fd: int) -> list[str]:
     return [*interpreter, "-u", str(adapter), str(event_fd), *argv[1:]]
 
 
-def _drain_output(stream, selector: selectors.BaseSelector, log) -> None:
+def _drain_output(
+    stream, selector: selectors.BaseSelector, log, scanner: ConsoleScanner,
+) -> list[tuple[str, int]]:
     """
-        将已就绪的输出同时送往本地日志与当前终端。
+        将已就绪的输出同时送往本地日志与当前终端，并扫描控制台错误。
 
         Args:
             stream: 子进程合并后的标准输出和标准错误流。
             selector: 当前监听器，遇到 EOF 时移除该流。
             log: 本次执行的原始日志。
+            scanner: 本次执行的控制台错误扫描器。
 
         Returns:
-            None: 已读取的内容按原字节写入两处。
+            list[tuple[str, int]]: 本批新命中的规则及日志字节位置。
     """
+    matches = []
     # 限制一次读取的批次大小，让高频业务输出也能让出处理退出事件和信号的机会。
     for _ in range(32):
         try:
@@ -122,15 +227,19 @@ def _drain_output(stream, selector: selectors.BaseSelector, log) -> None:
             break
         if not data:
             selector.unregister(stream)
+            matches.extend(scanner.finish())
             break
         log.write(data)
+        matches.extend(scanner.feed(data, log.tell()))
         sys.stdout.buffer.write(data)
         sys.stdout.buffer.flush()
+    return matches
 
 
 def run_application(
     store: Store, app_id: str, argv: list[str], *, restart_on_exit: bool = False,
     verify_topic: str | None = None, ros_facts_bin: Path | None = None,
+    error_patterns: tuple[str, ...] | list[str] = (),
 ) -> int:
     """
         一次命令完成登记、前台运行、输出保存和异常退出入库。
@@ -142,6 +251,7 @@ def run_application(
             restart_on_exit: 允许同一 ROS 1 launch 在异常退出后重启一次。
             verify_topic: 重启后需要验收的完整输出 Topic 名。
             ros_facts_bin: 可选的 C++ 验收程序路径。
+            error_patterns: 控制台错误字面量；命中后为本次执行创建事件。
 
         Returns:
             int: 启动命令的 shell 退出状态，信号退出使用 128 加信号编号。
@@ -152,12 +262,16 @@ def run_application(
         raise ValueError("--verify-topic requires --restart-on-exit")
     if ros_facts_bin is not None and verify_topic is None:
         raise ValueError("--ros-facts-bin requires --verify-topic")
+    patterns = normalize_error_patterns(error_patterns)
     topic_check = _topic_check(store, app_id, verify_topic, ros_facts_bin) if verify_topic is not None else None
-    status, failure = _run_once(store, app_id, argv)
+    status, failure = _run_once(store, app_id, argv, error_patterns=patterns)
     if restart_on_exit and failure is not None:
         incident_id, _ = failure
         print(f"[robotops] restarting {app_id} once for {incident_id}", file=sys.stderr, flush=True)
-        status, failure = _run_once(store, app_id, argv, restart_of=incident_id, topic_check=topic_check)
+        status, failure = _run_once(
+            store, app_id, argv, restart_of=incident_id, topic_check=topic_check,
+            error_patterns=patterns,
+        )
         if not status and failure is not None:
             status = failure[1]
     return 128 - status if status < 0 else status
@@ -165,7 +279,7 @@ def run_application(
 
 def _run_once(
     store: Store, app_id: str, argv: list[str], *, restart_of: str | None = None,
-    topic_check: tuple[str, dict] | None = None,
+    topic_check: tuple[str, dict] | None = None, error_patterns: tuple[str, ...] = (),
 ) -> tuple[int, tuple[str, int] | None]:
     execution_id = f"exec-{uuid4().hex}"
     log_dir = store.root / "executions"
@@ -173,6 +287,7 @@ def _run_once(
     log_path = log_dir / f"{execution_id}.log"
     binary, acceptance = topic_check if topic_check else (None, None)
     store.start_execution(app_id, execution_id, restart_of=restart_of, topic_acceptance=acceptance)
+    scanner = ConsoleScanner(error_patterns)
     process_name = Path(argv[0]).name
     stop_signal: int | None = None
     process = None
@@ -223,6 +338,14 @@ def _run_once(
             print(f"[robotops] {name} exited ({code}), incident {incident_id}", file=sys.stderr, flush=True)
             return incident_id
 
+        def record_console(matches: list[tuple[str, int]]):
+            for pattern, offset in matches:
+                incident_id = store.record_console_error(execution_id, pattern, offset)
+                print(
+                    f"[robotops] console error {pattern!r}, incident {incident_id}",
+                    file=sys.stderr, flush=True,
+                )
+
         selector = resources.enter_context(selectors.DefaultSelector())
         receiver = sender = None
         try:
@@ -272,7 +395,7 @@ def _run_once(
                 readable = {key.fileobj for key, _ in ready}
                 # 优先保存终端数据，ROS 退出回调单独到达时也尽量先读到崩溃前已刷新的错误行。
                 if stream in readable:
-                    _drain_output(stream, selector, log)
+                    record_console(_drain_output(stream, selector, log, scanner))
                 if receiver in readable:
                     for _ in range(32):
                         try:
@@ -319,6 +442,7 @@ def _run_once(
                 if topic_probe is not None and (result := _poll_topic_probe(*topic_probe)) is not None:
                     finish_topic(result)
                     topic_probe = None
+            record_console(scanner.finish())
         finally:
             operator_stopped = stop_signal is not None
             if topic_probe is not None:

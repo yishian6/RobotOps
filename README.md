@@ -11,7 +11,7 @@ RobotOps 在机器人主机上运行。**C++ 负责 ROS 1 感知和 Topic 验收
 ### 故障数据如何流转
 
 1. **ROS 1 自动调查。** C++ 检测首条消息超时或发布后停发，先将来源、序号、时间和阈值写入 `ros-facts.db`，再通过 Unix Socket 通知 Python。Worker 按来源和序号将实时消息与数据库回放去重，把触发事实交给 Agent，并按需加载 Topic 排查 Skill。
-2. **异常退出调查。** Runner 记录普通命令或 ROS launch 节点的退出码和故障前控制台位置。systemd 监测负责已登记服务的退出事件。可以从 API 发起调查，Agent 按事件回查已有日志或其他可用观测。
+2. **异常退出与控制台错误调查。** Runner 记录普通命令或 ROS launch 节点的退出码和故障前控制台位置；应用继续运行时，Runner 也会按显式配置的字面量扫描控制台错误并建事件。systemd 监测负责已登记服务的退出事件。控制台事件会由同应用的 Worker 自动调查，并回查命中日志。退出事件保存现场，符合授权的 ROS launch 由 Runner 负责重启。
 3. **证据与报告。** LangGraph 负责模型与工具往返。网关校验工具参数、应用范围与证据归属。长日志先给预览，再按原证据分页。上下文装配保留任务和关键证据，超过阈值按优先级裁剪。长调查还可用工作记忆记录假设、支持证据和反证。最终报告通过引用和原文校验后保存，逐轮请求可从快照回查。
 
 ### 恢复如何验收
@@ -24,7 +24,7 @@ RobotOps 在机器人主机上运行。**C++ 负责 ROS 1 感知和 Topic 验收
 |---|---|
 | [C++ 采集器](cpp/ros1_facts/) | ROS 1 消息到达观测、事实持久化、实时通知及重启后的 Topic 验收 |
 | [Python 平台](src/robotops/) | FastAPI、应用契约、事件与任务、Runner、工具网关和证据校验 |
-| [Agent 层](src/robotops/agent/) | DeepSeek 原生工具调用、LangGraph 循环、上下文、工作记忆和报告校验。默认单 Agent，手动调查可分派应用和系统子任务 |
+| [Agent 层](src/robotops/agent/) | DeepSeek 原生工具调用、LangGraph 循环、上下文、工作记忆和报告校验。单 Agent，按症状开放工具 |
 | SQLite、证据文件与 Redis | `ros-facts.db` 保存 C++ 事实，`runtime.db` 保存事件、任务、案例、证据索引、快照与报告。文件保留证据原文和 Trace，Redis 可缓存已校验的日志页 |
 | [配置](config/)、[示例](examples/)、[评测](benchmarks/)、[测试](tests/) | 运行配置、版本化 Prompt、Skill、可运行故障场景、对照实验和回归用例 |
 
@@ -44,32 +44,7 @@ uv sync --locked --extra dev
 uv run python -m robotops_examples.pipeline smoke
 ```
 
-### 跑一次真实模型调查
-
-在本地 `.env` 中提供 `DEEPSEEK_API_KEY`，启动示例 API。服务默认监听本机回环地址。
-
-```bash
-uv run --env-file .env python -m robotops_examples.pipeline serve
-```
-
-在另一个终端启动示例进程，注入处理停滞并创建事件。
-
-```bash
-curl -fsS -X POST http://127.0.0.1:8000/demo/start
-curl -fsS -X POST http://127.0.0.1:8000/demo/fault \
-  -H 'Content-Type: application/json' -d '{"mode":"processing_stalled"}'
-curl -fsS -X POST http://127.0.0.1:8000/incidents \
-  -H 'Content-Type: application/json' \
-  -d '{"app_id":"pipeline","symptom":"生产端继续发送，处理端停止输出"}'
-```
-
-将上一步返回的 `id` 填入 `INCIDENT_ID`。调查请求会调用模型，清理命令会停止示例子进程。
-
-```bash
-INCIDENT_ID='<事件 ID>'
-curl -fsS -X POST "http://127.0.0.1:8000/incidents/${INCIDENT_ID}/investigate"
-curl -fsS -X DELETE http://127.0.0.1:8000/demo
-```
+用 `uv run python -m robotops_examples.pipeline serve` 启动隔离的 UDP 恢复示例。调用 `POST /demo/start` 后用 `POST /demo/fault` 发送 `{"mode":"processing_stalled"}`，后台根据发送速率、处理完成速率和在途耗时自动识别停滞。每个示例会话最多重启一次处理子进程，新实例重新产出后关单。用 `input_stopped` 注入上游断流，可以验证仅记录故障的路径。通过 `GET /incidents` 查看结果。
 
 只启动核心 API 时用 `uv run robotops serve`。示例和核心服务都可从本机打开交互式接口。 [API 文档](http://127.0.0.1:8000/docs)
 
@@ -102,7 +77,7 @@ build/ros1_facts/robotops_ros1_facts camera /camera/image_raw 2000 \
 
 示例中，订阅后等不到首条消息的阈值是 **10 秒**，开始收到消息后的停发阈值是 **2 秒**。每个事实库绑定一个应用和一个 Topic，Worker 的 `--facts-db` 指向采集器写入的库。Python 将实时通知和只读回放按来源、序号去重。
 
-自动调查默认最多 6 次模型请求。只收到完整的触发事实、缺少现场适配器且没有适用案例时，首轮直接提交报告。适用的 Topic Skill 随系统消息下发，名称和指纹可在 Trace 查到。
+自动调查默认最多 6 次模型请求。Worker 在加载 Noetic 的环境中运行时，可通过 `inspect_ros_topic` 查询触发 Topic 的发布者、订阅者和消息类型，查询不依赖日志。ROS Master 不可访问时，工具明确返回不可用。触发事实随任务发送，有适用历史案例时可进一步检索。ROS Topic 事件由 Worker 自动调查。
 
 ### 为一个独立的 ROS 1 launch 启用一次重启
 
@@ -125,6 +100,18 @@ uv run robotops run --restart-on-exit --verify-topic /camera/image_raw \
 ```
 
 重启的 launch 稳定后，C++ 检查同一发布节点的连续新消息，跳过首条锁存回放。允许的消息间隔取契约的 `health.max_output_silence_seconds`，默认 1 秒。连续窗口至少 5 秒，且至少是允许间隔的三倍。可在事件详情的 `launch_restart.topic_acceptance` 查看验收结果。只有 `PASSED` 会把关联退出事件转为 `RESOLVED`。
+
+示例的 UDP 看门狗是另一条关单路径：重启后实测"新实例存活且输出速率恢复"，`finish_run(..., recovery_verified=True)` 会把事件置为 `RESOLVED`。两条路径的差别是证据来源——一条是 C++ 探针的 Topic 回执，一条是 Python 侧指标采样。
+
+### 控制台错误自动建事件
+
+应用继续发布 Topic，但控制台出现明确错误时，可以用字面量规则创建事件。
+
+```bash
+uv run robotops run --error-pattern "calibration failed" camera -- python camera_worker.py
+```
+
+规则忽略大小写，最多 5 条，每条不超过 200 字符。同一次启动里同一规则只建一条事件；进程重启后是新的执行实例，可以再次触发。事件详情通过 `console_event` 返回执行实例、规则和日志偏移，`GET /incidents/{id}/logs` 可回查命中位置附近的已保存控制台片段。同应用的 `watch-ros-facts` Worker 会自动领取控制台事件并调查，控制台命中本身不触发重启。
 
 ### 监测已有 systemd 服务
 
@@ -170,7 +157,7 @@ uv run pytest -q -rs
 uv run robotops check-prompts
 uv run python -m robotops_benchmarks.context
 uv run python -m robotops_benchmarks.e2e --provider scripted \
-  --scenarios processing_stalled --strategies evidence --modes single --repeats 1
+  --scenarios processing_stalled --strategies evidence --repeats 1
 
 # 构建采集器并加载 Noetic 后跑全套。
 ROBOTOPS_ROS1_FACTS_BIN="$PWD/build/ros1_facts/robotops_ros1_facts" \

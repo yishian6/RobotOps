@@ -16,7 +16,6 @@ from robotops_benchmarks.context import compare, protocol_valid
 from robotops.agent.client import DeepSeekClient, ModelError
 from robotops.agent.context import ContextSnapshots, aggregate_logs, assemble, canonical
 from robotops.agent.memory import MemoryStore, WorkingMemory
-from robotops.agent.supervision import RoleScope
 from robotops.agent.usage import summarize_usage
 from robotops.agent.workflow import _validate_report, investigate
 from robotops.api import create_app
@@ -171,22 +170,6 @@ def test_memory_scope_and_monotonic_counter_evidence(investigation):
     other = store.start_run(next_incident["id"], "fixture")
     with pytest.raises(ValueError):
         MemoryStore(store, other).update(WorkingMemory(critical_ids=[counter]))
-
-
-def test_supervisor_can_only_write_memory_with_visible_evidence(investigation):
-    store, _, incident = investigation
-    run_id = store.start_run(incident["id"], "fixture")
-    visible = store.save_evidence(run_id, "query_metrics", {"status": "ok"})
-    unshared = store.save_evidence(run_id, "inspect_process", {"status": "ok"})
-    scope = RoleScope(ToolGateway(store, None, run_id), "supervisor", [visible])
-
-    denied = scope.execute("update_working_memory", {"critical_ids": [unshared]})
-    assert denied == {"status": "error", "error": "Memory cites evidence outside this agent's scope"}
-    assert MemoryStore(store, run_id).current()["version"] == 0
-
-    accepted = scope.execute("update_working_memory", {"critical_ids": [visible]})
-    assert accepted == {"status": "ok", "version": 1, "protected_ids": [visible]}
-    assert MemoryStore(store, run_id).current()["memory"]["critical_ids"] == [visible]
 
 
 def test_log_query_reuses_complete_scan_and_can_read_fresh_logs(investigation):
@@ -688,7 +671,7 @@ def test_api_cases_usage_snapshots_and_invalid_model_usage(tmp_path, invalid_pro
             "usage": {"prompt_tokens": 123, "completion_tokens": 9},
         }
 
-    with TestClient(create_app(Config(data_dir=tmp_path), complete=model)) as client:
+    with TestClient(create_app(Config(data_dir=tmp_path))) as client:
         assert client.get("/health").json()["stage"] == "G1"
         client.post(
             "/applications", json={"app_id": "navigation", "version": "2", "components": ["sensor"]}
@@ -709,7 +692,7 @@ def test_api_cases_usage_snapshots_and_invalid_model_usage(tmp_path, invalid_pro
         incident = client.post(
             "/incidents", json={"app_id": "navigation", "symptom": "断流"}
         ).json()
-        run = client.post(f"/incidents/{incident['id']}/investigate").json()
+        run = investigate(client.app.state.store, None, incident["id"], model, "fixture")
         assert run["state"] == "FAILED"
         # 诊断失败也可能产生费用，且无效协议中的私有字段不能为记录用量而进入公开轨迹。
         def unexpected_snapshot(*_):
@@ -829,7 +812,7 @@ def test_case_is_never_accepted_as_current_root_cause(investigation):
         return {"message": {"role": "assistant", "content": json.dumps(report)}}
 
     run = investigate(store, None, incident["id"], model, "fixture")
-    assert run["state"] == "FAILED" and "current observation" in run["error"]
+    assert run["state"] == "FAILED" and "live probe" in run["error"]
 
 
 @pytest.mark.parametrize(("tool", "passed", "error"), [
