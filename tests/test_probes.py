@@ -140,6 +140,51 @@ def test_query_metrics_marks_a_missing_rate_as_unknown(monkeypatch):
     assert "不等于速率为 0" in metrics["note"]
 
 
+def test_ros_probe_observer_reads_node_info_and_parameter_values(monkeypatch):
+    def fake_run(argv, **_kwargs):
+        if argv[:2] == ["rosnode", "info"]:
+            assert argv == ["rosnode", "info", "/camera_node"]
+            return _completed(argv, "Node [/camera_node]\nPid: 4242\nSubscribers: [/encoder]\n")
+        if argv[:2] == ["rosparam", "get"]:
+            if argv[2] == "/camera/fps":
+                return _completed(argv, "15.0\n")
+            return subprocess.CompletedProcess(argv, 1, "", "ERROR: parameter not set")
+        raise AssertionError(f"unexpected command: {argv}")
+
+    monkeypatch.setattr("robotops.probes.subprocess.run", fake_run)
+    observer = RosProbeObserver("camera", {"ros_fact": {"topic": "/smoke/output"}})
+    info = observer.node_info("/camera_node")
+    assert info["pid"] == 4242
+    assert "Pid: 4242" in info["connections"]
+    values = observer.parameter_values(["/camera/fps", "/camera/missing"])
+    assert values["values"]["/camera/fps"].strip() == "15.0"
+    assert "parameter not set" in values["values"]["/camera/missing"]["error"]
+
+
+def test_gateway_passes_node_and_parameter_arguments(monkeypatch, tmp_path, topic_fact):
+    store = Store(tmp_path)
+    store.register(ApplicationContract(app_id="camera", components=["camera"]))
+    incident_id = store.ingest_ros_fact("camera", topic_fact)
+    run_id = store.start_run(incident_id, "fixture", automatic=True)
+
+    def fake_run(argv, **_kwargs):
+        if argv[:2] == ["rosnode", "info"]:
+            return _completed(argv, "Node [/camera_node]\nPid: 7\n")
+        if argv[:2] == ["rosparam", "get"]:
+            return _completed(argv, "20\n")
+        return _completed(argv, "")
+
+    monkeypatch.setattr("robotops.probes.subprocess.run", fake_run)
+    incident = store.incident(incident_id)
+    gateway = ToolGateway(store, probe_observer("camera", incident), run_id)
+
+    process = gateway.execute("inspect_process", {"node": "/camera_node"})
+    assert process["status"] == "ok" and process["data"]["pid"] == 7
+    params = gateway.execute("get_recent_config_changes", {"names": ["/camera/fps"]})
+    assert params["status"] == "ok"
+    assert params["data"]["values"]["/camera/fps"].strip() == "20"
+
+
 def test_probe_observer_requires_a_topic_observation():
     assert probe_observer("camera", {"ros_fact": None}) is None
     assert probe_observer("camera", {}) is None

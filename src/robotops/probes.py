@@ -157,6 +157,43 @@ class RosProbeObserver:
             "since_applied": since is not None,
         }
 
+    def node_info(self, node: str) -> dict:
+        """
+        用 `rosnode info` 检查指定节点的存活与连接。
+
+        Args:
+            node: 形如 `/camera_node` 的 ROS 节点名，由模型从登记信息里选。
+
+        Returns:
+            dict: 原始输出与解析出的 pid；解析不到时 pid 为 None。
+        """
+        text = run_command(["rosnode", "info", node])
+        match = re.search(r"Pid:\s*(\d+)", text)
+        return {
+            "source": "rosnode info",
+            "node": node,
+            "pid": int(match.group(1)) if match else None,
+            "connections": text,
+        }
+
+    def parameter_values(self, names: list[str]) -> dict:
+        """
+        按参数名读取 `rosparam get` 的值；单条失败只记录该参数的错误。
+
+        Args:
+            names: 参数全名列表，最多 5 个，由工具 Schema 限制。
+
+        Returns:
+            dict: 每个参数的值文本或错误说明。
+        """
+        values: dict[str, object] = {}
+        for name in names:
+            try:
+                values[name] = run_command(["rosparam", "get", name], max_bytes=2048)
+            except ObservationUnavailable as exc:
+                values[name] = {"error": str(exc)}
+        return {"source": "rosparam get", "values": values}
+
     def get_recent_config_changes(self) -> dict:
         """列出 ROS 参数服务器上的参数名；只读，且不构造历史 diff。"""
         names = run_command(["rosparam", "list"]).splitlines()

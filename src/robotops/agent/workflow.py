@@ -291,13 +291,21 @@ def investigate(
         if not knowledge_skill:
             omitted.add("read_knowledge")
         if isinstance(observer, RosProbeObserver):
-            omitted.update({"get_recent_config_changes", "inspect_process"})
             if not log_roots(observer.app_id):
                 omitted.add("search_logs")
             for tool in tools:
                 function = tool["function"]
                 if function["name"] == "query_metrics":
                     function["description"] = "采样故障输出 Topic 的消息到达速率。无有效采样时速率未知。"
+                if function["name"] == "inspect_process":
+                    function["description"] = (
+                        "查 ROS 节点：不传 node 列出登记节点；传 node 用 rosnode info "
+                        "返回 pid 与连接。"
+                    )
+                if function["name"] == "get_recent_config_changes":
+                    function["description"] = (
+                        "查 ROS 参数：不传 names 只列参数名；传 names（最多 5 个）返回参数值。"
+                    )
         tools = [tool for tool in tools if tool["function"]["name"] not in omitted]
         report = graph.run(
             messages, [*tools, report_tool], execute,

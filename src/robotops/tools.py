@@ -23,13 +23,30 @@ from .observations import (
     process_info,
     window_diagnostic_fields,
 )
-from .probes import run_command
+from .probes import RosProbeObserver, run_command
 from .retrieval import CaseCreate, CaseLibrary
 from .storage import Store
 
 
 class NoArgs(Model):
     """无参工具仍拒绝额外字段，防止调用者注入自选路径、应用或 PID。"""
+
+
+_ROS_NAME = r"^/[A-Za-z0-9_/]*$"
+
+
+class ProcessArgs(Model):
+    """可选节点名；给了就查该节点的存活与连接，不给只列登记节点。"""
+
+    node: str | None = Field(default=None, pattern=_ROS_NAME, max_length=200)
+
+
+class ConfigArgs(Model):
+    """可选参数名；给了就读取对应值，不给只列参数名。"""
+
+    names: list[Annotated[str, Field(pattern=_ROS_NAME, max_length=200)]] = Field(
+        default_factory=list, max_length=5,
+    )
 
 
 class MetricArgs(Model):
@@ -228,7 +245,10 @@ TOOL_SPECS = {
         "ROS launch 场景读取启动器及已记录的节点退出信息，CPU 或日志无变化不能单独证明卡死。",
     ),
     "get_application_contract": (NoArgs, "读取本次事件的应用契约、组件和健康标准。"),
-    "inspect_process": (NoArgs, "检查受管组件的真实进程状态、启动实例、内存与遥测。"),
+    "inspect_process": (
+        ProcessArgs,
+        "查 ROS 节点：不传 node 列出登记节点；传 node 运行 rosnode info，返回 pid 与连接。",
+    ),
     "query_metrics": (
         MetricArgs,
         "采样输入输出速率和新鲜度。in_flight_processing_age_ms 是未完成样本耗时，"
@@ -240,7 +260,10 @@ TOOL_SPECS = {
         "回看此前的记录时，按证据 ID 用 read_evidence 从 offset=0 分页。"
         "确需查看后续日志时，用上次日志结果的 observed_at 作为 since。",
     ),
-    "get_recent_config_changes": (NoArgs, "读取受管应用的配置变更记录和当前配置版本。"),
+    "get_recent_config_changes": (
+        ConfigArgs,
+        "查 ROS 参数：不传 names 只列参数名；传 names（最多 5 个）返回对应参数值。",
+    ),
     "read_evidence": (
         EvidenceArgs,
         "按证据 ID 回取本次调查的原始观测。日志默认每页 20 条，按需用 next_offset 续查。"
@@ -409,6 +432,14 @@ class ToolGateway:
         try:
             if name == "get_application_contract":
                 data = self.store.contract(self.incident["app_id"])
+            elif name == "inspect_process" and args.node:
+                if not isinstance(self.observer, RosProbeObserver):
+                    raise ObservationUnavailable("Node inspection requires the ROS probe observer")
+                data = self.observer.node_info(args.node)
+            elif name == "get_recent_config_changes" and args.names:
+                if not isinstance(self.observer, RosProbeObserver):
+                    raise ObservationUnavailable("Parameter reads require the ROS probe observer")
+                data = self.observer.parameter_values(args.names)
             elif name == "inspect_execution":
                 data = self._inspect_execution(args.sample_seconds)
             elif name == "inspect_ros_topic":
