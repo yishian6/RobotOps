@@ -13,6 +13,7 @@
 #include <cerrno>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -193,6 +194,12 @@ public:
                 DROP TABLE legacy_topic_silences;
             )sql");
         }
+        {
+            Statement rate_column(handle, "SELECT 1 FROM pragma_table_info('topic_silences') WHERE name='rate'");
+            if (!rate_column.next()) {
+                execute("ALTER TABLE topic_silences ADD COLUMN rate TEXT");
+            }
+        }
         execute("COMMIT");
     }
 
@@ -212,16 +219,19 @@ public:
     }
 
     Json record(std::optional<std::int64_t> last_message_at_ms, Milliseconds silence,
-                Milliseconds threshold) {
+                Milliseconds threshold, const Json& rate = nullptr) {
         const auto observed_at_ms = now_ms();
         Statement row(database_.get(), R"sql(
-            INSERT INTO topic_silences (observed_at_ms, last_message_at_ms, silent_ms, threshold_ms)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO topic_silences (observed_at_ms, last_message_at_ms, silent_ms, threshold_ms, rate)
+            VALUES (?, ?, ?, ?, ?)
         )sql");
         row.bind(1, observed_at_ms);
         row.bind(2, last_message_at_ms);
         row.bind(3, silence.count());
         row.bind(4, threshold.count());
+        if (!rate.is_null()) {
+            row.bind(5, rate.dump());
+        }
         row.next();
 
         Json fact = source_;
@@ -232,6 +242,10 @@ public:
             {"last_message_at_ms", last_message_at_ms ? Json(*last_message_at_ms) : Json(nullptr)},
             {"silent_ms", silence.count()}, {"threshold_ms", threshold.count()},
         });
+        if (!rate.is_null()) {
+            fact["kind"] = "topic_low_rate";
+            fact["rate"] = rate;
+        }
         return fact;
     }
 
@@ -276,22 +290,43 @@ class TopicObserver {
 public:
     TopicObserver(ros::NodeHandle& node, FactDatabase& database, const FactPublisher& publisher,
                   const std::string& topic, Milliseconds threshold,
-                  std::optional<Milliseconds> startup_timeout)
+                  std::optional<Milliseconds> startup_timeout, double min_output_hz)
         : database_(database), publisher_(publisher), threshold_(threshold),
-          startup_timeout_(startup_timeout),
-          subscriber_(node.subscribe(topic, 1, &TopicObserver::receive, this)) {}
+          startup_timeout_(startup_timeout), min_output_hz_(min_output_hz),
+          subscriber_(node.subscribe(topic, min_output_hz > 0 ? 256 : 1, &TopicObserver::receive, this)) {}
 
     void poll() {
         const auto threshold = last_message_ ? std::optional(threshold_) : startup_timeout_;
-        if (!threshold || recorded_) {
+        const auto now = SteadyClock::now();
+        const auto silence = std::chrono::duration_cast<Milliseconds>(now - last_message_.value_or(started_));
+        if (threshold && silence >= *threshold) {
+            if (!recorded_) {
+                publisher_.publish(database_.record(last_message_at_ms_, silence, *threshold));
+                recorded_ = true;
+            }
+            rate_started_.reset();
+            rate_samples_ = 0;
+            low_rate_recorded_ = false;
             return;
         }
-        const auto silence = std::chrono::duration_cast<Milliseconds>(
-            SteadyClock::now() - last_message_.value_or(started_));
-        if (silence >= *threshold) {
-            publisher_.publish(database_.record(last_message_at_ms_, silence, *threshold));
-            recorded_ = true;
+        if (!rate_started_) {
+            return;
         }
+        const auto window = std::chrono::duration_cast<Milliseconds>(now - *rate_started_);
+        if (window < Milliseconds(5000)) {
+            return;
+        }
+        const auto hz = rate_samples_ * 1000.0 / window.count();
+        if (hz >= min_output_hz_) {
+            low_rate_recorded_ = false;
+        } else if (rate_samples_ >= 2 && !low_rate_recorded_) {
+            publisher_.publish(database_.record(last_message_at_ms_, silence, threshold_, {
+                {"samples", rate_samples_}, {"window_ms", window.count()}, {"minimum_hz", min_output_hz_},
+            }));
+            low_rate_recorded_ = true;
+        }
+        rate_started_ = now;
+        rate_samples_ = 0;
     }
 
 private:
@@ -299,6 +334,13 @@ private:
         last_message_ = SteadyClock::now();
         last_message_at_ms_ = now_ms();
         recorded_ = false;
+        if (min_output_hz_ > 0) {
+            if (rate_started_) {
+                ++rate_samples_;
+            } else {
+                rate_started_ = last_message_;
+            }
+        }
     }
 
     FactDatabase& database_;
@@ -307,6 +349,10 @@ private:
     std::optional<Milliseconds> startup_timeout_;
     std::optional<SteadyClock::time_point> last_message_;
     std::optional<std::int64_t> last_message_at_ms_;
+    const double min_output_hz_;
+    std::optional<SteadyClock::time_point> rate_started_;
+    std::int64_t rate_samples_ = 0;
+    bool low_rate_recorded_ = false;
     bool recorded_ = false;
     ros::Subscriber subscriber_;
     const SteadyClock::time_point started_ = SteadyClock::now();
@@ -446,7 +492,15 @@ int main(int argc, char** argv) {
         database.bind_source(app, topic);
         FactPublisher publisher(argv[4]);
         ros::NodeHandle node;
-        TopicObserver observer(node, database, publisher, topic, Milliseconds(threshold), startup_timeout);
+        double min_output_hz = 0;
+        ros::NodeHandle private_node("~");
+        if (private_node.hasParam("min_output_hz") &&
+            (!private_node.getParam("min_output_hz", min_output_hz) ||
+             !std::isfinite(min_output_hz) || min_output_hz < 0 || min_output_hz > 1000)) {
+            throw std::invalid_argument("Invalid min_output_hz");
+        }
+        TopicObserver observer(
+            node, database, publisher, topic, Milliseconds(threshold), startup_timeout, min_output_hz);
         ros::WallRate rate(50);
         while (ros::ok()) {
             ros::spinOnce();

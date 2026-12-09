@@ -288,7 +288,14 @@ class Store:
                 return None
             topic = fact["topic"]
             elapsed = fact["silent_ms"]
-            if fact["kind"] == "topic_startup_timeout":
+            if fact["kind"] == "topic_low_rate":
+                rate = fact["rate"]
+                actual = rate["samples"] * 1000 / rate["window_ms"]
+                symptom = (
+                    f"ROS 1 Topic {topic} received {actual:.2f} Hz, below "
+                    f"{rate['minimum_hz']:g} Hz over {rate['window_ms']} ms"
+                )
+            elif fact["kind"] == "topic_startup_timeout":
                 symptom = f"ROS 1 Topic {topic} received no first message within {elapsed} ms of subscribing"
             else:
                 symptom = f"ROS 1 Topic {topic} had no messages for {elapsed} ms"

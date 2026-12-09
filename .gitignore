@@ -18,6 +18,7 @@ data/
 *.md
 !/README.md
 !/config/skills/*/SKILL.md
+!/config/knowledge/*.md
 .vscode
 .codegraph
 .planning

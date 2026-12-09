@@ -4,7 +4,6 @@
 
 import hashlib
 import json
-import subprocess
 from collections.abc import Collection
 from datetime import datetime
 from typing import Annotated
@@ -13,6 +12,7 @@ from pydantic import AwareDatetime, Field, TypeAdapter, ValidationError
 
 from .agent.memory import EvidenceID, MemoryStore, WorkingMemory
 from .evidence_cache import evidence_file_stamp
+from .knowledge import search_knowledge
 from .models import ApplicationContract, Identifier, Model, RosTopic, utc_now
 from .observations import (
     ObservationSource,
@@ -20,7 +20,8 @@ from .observations import (
     log_rows_key,
     window_diagnostic_fields,
 )
-from .retrieval import CaseLibrary
+from .probes import run_command
+from .retrieval import CaseCreate, CaseLibrary
 from .storage import Store
 
 
@@ -186,6 +187,23 @@ def _log_page(
     }
 
 
+class KnowledgeArgs(Model):
+    """知识页检索：关键词和返回页数，不接受路径或文件名。"""
+
+    query: str = Field(min_length=1, max_length=200)
+    limit: int = Field(default=3, ge=1, le=10)
+
+
+class DraftCaseArgs(Model):
+    """把一次已确认的排查结论写成草稿案例；只存知识，不改变现场。"""
+
+    title: str = Field(min_length=1, max_length=300)
+    symptoms: str = Field(min_length=1, max_length=4000)
+    root_cause: str = Field(min_length=1, max_length=4000)
+    resolution: str = Field(min_length=1, max_length=4000)
+    components: list[Identifier] = Field(default_factory=list, max_length=20)
+
+
 class CaseArgs(Model):
     """
         检索条件只能收窄本次应用范围；版本由服务端契约确定。
@@ -223,6 +241,15 @@ TOOL_SPECS = {
         "processing_latency_ms 指上次已完成样本耗时。",
     ),
     "retrieve_cases": (CaseArgs, "检索适用于当前应用版本/组件的已验证历史经验；不代表当前根因。"),
+    "draft_case": (
+        DraftCaseArgs,
+        "把本次有现场证据支持的结论写成草稿案例。草稿不参与检索，需人工确认"
+        "（robotops confirm-case）后才生效；没有证据支撑的根因不要写入。",
+    ),
+    "read_knowledge": (
+        KnowledgeArgs,
+        "检索项目知识页（历史故障判据与处置）。只用于产生假设，不能作为已确认原因的证据。",
+    ),
     "update_working_memory": (
         WorkingMemory,
         "仅在后续还需多轮取证时保存事实、假设和待查问题；支持和反对引用均保护原文。"
@@ -233,6 +260,8 @@ DIRECT_OBSERVATION_TOOLS = {"inspect_process", "query_metrics", "search_logs", "
 # 能"确认"假设的证据工具：必须是真正查了现场的探针。
 # 触发观测（ros1_topic_observation）、退出记录、历史案例和应用契约只能说明现象或方向。
 CONFIRMABLE_OBSERVATION_TOOLS = DIRECT_OBSERVATION_TOOLS | {"inspect_ros_topic"}
+# 知识页和案例一样只产假设；不要在报告校验里放开，否则模型可以拿它"确认"原因。
+KNOWLEDGE_TOOLS = {"read_knowledge"}
 
 
 def tool_definitions(allowed: Collection[str] | None = None) -> list[dict]:
@@ -375,16 +404,10 @@ class ToolGateway:
                 if fact is None:
                     raise ObservationUnavailable("This event has no ROS Topic observation")
                 topic = TypeAdapter(RosTopic).validate_python(fact["topic"])
-                try:
-                    result = subprocess.run(
-                        ["rostopic", "info", topic], capture_output=True, text=True,
-                        errors="replace", timeout=3, check=False,
-                    )
-                except subprocess.TimeoutExpired as exc:
-                    raise ObservationUnavailable("ROS Master query timed out") from exc
-                if result.returncode:
-                    raise ObservationUnavailable(result.stderr.strip()[:1024] or "ROS Topic query failed")
-                data = {"topic": topic, "registration": result.stdout[:4096]}
+                data = {
+                    "topic": topic,
+                    "registration": run_command(["rostopic", "info", topic]),
+                }
             elif name == "search_logs" and (
                 "execution_exit" in self.incident or "console_event" in self.incident
             ):
@@ -392,6 +415,21 @@ class ToolGateway:
                 data = self.store.execution_logs(
                     self.incident["id"], args.keyword, args.limit, args.since,
                 )
+            elif name == "draft_case":
+                contract = self.store.contract(self.incident["app_id"])
+                body = CaseLibrary(self.store).add(CaseCreate(
+                    app_id=contract["app_id"], app_version=contract["version"],
+                    components=list(args.components or contract["components"]),
+                    title=args.title, symptoms=args.symptoms,
+                    root_cause=args.root_cause, resolution=args.resolution,
+                    source_uri=f"run:{self.run_id}",
+                ))
+                data = {
+                    "case_id": body["id"], "state": "draft",
+                    "note": "草稿不参与检索；人工确认后生效（robotops confirm-case）。",
+                }
+            elif name == "read_knowledge":
+                data = search_knowledge(args.query, args.limit)
             elif name == "retrieve_cases":
                 try:
                     contract = self.store.contract(self.incident["app_id"])

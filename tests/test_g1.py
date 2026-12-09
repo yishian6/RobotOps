@@ -815,16 +815,20 @@ def test_case_is_never_accepted_as_current_root_cause(investigation):
     assert run["state"] == "FAILED" and "live probe" in run["error"]
 
 
-@pytest.mark.parametrize(("tool", "passed", "error"), [
-    ("retrieve_cases", False, "须引用本次调查"),
-    ("inspect_process", True, "已通过恢复验收"),
-    ("inspect_process", False, None),
+@pytest.mark.parametrize(("tool", "passed", "source", "error"), [
+    ("retrieve_cases", False, None, "须引用本次调查"),
+    ("inspect_process", True, None, "已通过恢复验收"),
+    ("inspect_process", False, None, None),
+    ("inspect_process", False, "rosnode list", "须引用本次调查"),
 ])
-def test_restart_suggestion_requires_observation_and_unverified_recovery(investigation, tool, passed, error):
+def test_restart_suggestion_requires_observation_and_unverified_recovery(investigation, tool, passed, source, error):
     store, contract, incident = investigation
     run_id = store.start_run(incident["id"], "fixture")
     evidence_id = store.save_evidence(run_id, tool, {
-        "status": "ok", "data": {"components": {"planner": {"process": {"alive": False}}}},
+        "status": "ok", "data": (
+            {"source": source, "nodes": ["/planner"]} if source
+            else {"components": {"planner": {"process": {"alive": False}}}}
+        ),
     })
     report = {
         **manual_report(),

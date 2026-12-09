@@ -77,7 +77,9 @@ build/ros1_facts/robotops_ros1_facts camera /camera/image_raw 2000 \
 
 示例中，订阅后等不到首条消息的阈值是 **10 秒**，开始收到消息后的停发阈值是 **2 秒**。每个事实库绑定一个应用和一个 Topic，Worker 的 `--facts-db` 指向采集器写入的库。Python 将实时通知和只读回放按来源、序号去重。
 
-自动调查默认最多 6 次模型请求。Worker 在加载 Noetic 的环境中运行时，可通过 `inspect_ros_topic` 查询触发 Topic 的发布者、订阅者和消息类型，查询不依赖日志。ROS Master 不可访问时，工具明确返回不可用。触发事实随任务发送，有适用历史案例时可进一步检索。ROS Topic 事件由 Worker 自动调查。
+自动调查默认最多 6 次模型请求。ROS 事件的观测工具直接调用 ROS 1 标准命令：`rostopic info` 看发布者/订阅者登记，`rosnode list` 查看节点登记，`rostopic hz` 采样故障输出 Topic 的到达速率。命令统一经过 `run_command` 执行：不使用 shell、有超时，返回内容会截断；ROS Master 不可访问时工具明确返回不可用。触发事实随任务发送，有适用历史案例时可进一步检索。ROS Topic 事件和控制台事件由 Worker 自动调查。ROS 日志按应用读取。如将 `ROBOTOPS_LOG_ROOTS` 指向 `/var/log/robotops`，`camera` 事件只搜索 `/var/log/robotops/camera/`。
+
+同一个采集命令可以加 ROS 私有参数 `_min_output_hz:=10.0`，在消息持续到达但 5 秒窗口频率低于 10 Hz 时触发低频调查。阈值按应用实测配置。低频事件保留样本数、窗口时长及最低频率，持续同一次低频只记录一次。重启仍由现有 Runner 授权和验收规则决定。
 
 ### 为一个独立的 ROS 1 launch 启用一次重启
 

@@ -7,8 +7,10 @@ from functools import partial
 from pydantic import ValidationError
 
 from ..config import ContextWindow
+from ..knowledge import has_knowledge_pages
 from ..models import DiagnosticReport
 from ..observations import ObservationSource
+from ..probes import RosProbeObserver, log_roots, probe_observer
 from ..retrieval import CaseLibrary
 from ..storage import Store
 from ..tools import (
@@ -22,7 +24,7 @@ from .context import ContextSnapshots, Strategy
 from .graph import DEFAULT_MAX_MODEL_CALLS, InvestigationGraph, ModelCallBudget
 from .memory import MemoryStore
 from .prompt_loader import InvestigationPrompt, investigation_messages, load_investigation_prompt
-from .skills import load_incident_skill
+from .skills import load_incident_skill, load_knowledge_skill
 
 SUBMIT_REPORT = "submit_report"
 _REPORT_INSTRUCTION = (
@@ -157,6 +159,7 @@ def _validate_report(
         if not any(
             observations[eid]["tool"] in {"inspect_process", "query_metrics", "search_logs"}
             and observations[eid]["raw"].get("status") == "ok"
+            and (observations[eid]["raw"].get("data") or {}).get("source") != "rosnode list"
             for eid in action.evidence_ids
         ):
             raise ModelError("重启建议须引用本次调查的进程、指标或日志证据。仅有静默事实或历史案例时应先补证。")
@@ -170,12 +173,16 @@ def _with_trigger_evidence(store: Store, run_id: str, incident: dict) -> tuple[d
     if fact is None:
         return incident, None
     evidence_id = store.save_ros_fact_evidence(run_id, fact)
+    goal = (
+        "用现场证据说明 Topic 低频的影响。窗口内有消息到达，可复测当前速率；"
+        "缺少上游输入和处理进度时，保留根因待查。"
+        if fact["kind"] == "topic_low_rate" else
+        "用现场证据说明 Topic 静默和可能影响。该记录仅证明采集端在给定窗口内"
+        "未收到消息，根因依据不足时保留待查。"
+    )
     return {
         **incident, "ros_fact": {**fact, "evidence_id": evidence_id},
-        "investigation_goal": (
-            "用现场证据说明 Topic 静默和可能影响。该记录仅证明采集端在给定窗口内"
-            "未收到消息，根因依据不足时保留待查。"
-        ),
+        "investigation_goal": goal,
     }, evidence_id
 
 
@@ -220,8 +227,12 @@ def investigate(
         incident, evidence_id = _with_trigger_evidence(store, run_id, incident)
         initial_evidence = (evidence_id,) if evidence_id is not None else ()
         ros_event = evidence_id is not None
+        if observer is None:
+            # ROS 标准命令就是一套通用观测源：不需要按应用写适配器。
+            observer = probe_observer(incident["app_id"], incident)
+            gateway.observer = observer
         model_contract = contract
-        if ros_event and observer is None and prompt.version != "investigation/v1":
+        if ros_event and prompt.version != "investigation/v1":
             # Input-rate requirements do not describe this output Topic observation.
             health = contract.get("health", {}).copy()
             health.pop("min_input_hz", None)
@@ -232,11 +243,20 @@ def investigate(
         )
         if skill:
             report_instruction += "\n\n" + skill[0]
+        knowledge_skill = (
+            load_knowledge_skill()
+            if automatic and enable_skills and prompt.version != "investigation/v1" and has_knowledge_pages()
+            else None
+        )
+        if knowledge_skill:
+            report_instruction += "\n\n" + knowledge_skill[0]
         messages, metadata = investigation_messages(
             incident, model_contract, prompt, report_tool_instruction=report_instruction,
         )
         if skill:
             metadata["skill"] = skill[1]
+        if knowledge_skill:
+            metadata["knowledge_skill"] = knowledge_skill[1]
         report_tool = {
             "type": "function",
             "function": {
@@ -256,12 +276,26 @@ def investigate(
                 omitted.add("update_working_memory")
         if not ros_event:
             omitted.add("inspect_ros_topic")
+        if automatic and not CaseLibrary(store).has_applicable_cases(contract):
+            # 没有适用案例时，检索工具只会返回空，不必占一轮。
+            omitted.add("retrieve_cases")
         if automatic and observer is None:
+            # 既没有适配器、也没有 ROS 触发事实：没有任何可用的环境观测源。
             omitted.update(DIRECT_OBSERVATION_TOOLS)
-            if "console_event" in incident:
+            if "console_event" in incident or "execution_exit" in incident:
                 omitted.discard("search_logs")
-            if not CaseLibrary(store).has_applicable_cases(contract):
-                omitted.add("retrieve_cases")
+        if not knowledge_skill:
+            omitted.add("read_knowledge")
+        if isinstance(observer, RosProbeObserver):
+            omitted.add("get_recent_config_changes")
+            if not log_roots(observer.app_id):
+                omitted.add("search_logs")
+            for tool in tools:
+                function = tool["function"]
+                if function["name"] == "inspect_process":
+                    function["description"] = "列出 ROS Master 的节点登记。登记不证明进程存活。"
+                elif function["name"] == "query_metrics":
+                    function["description"] = "采样故障输出 Topic 的消息到达速率。无有效采样时速率未知。"
         tools = [tool for tool in tools if tool["function"]["name"] not in omitted]
         report = graph.run(
             messages, [*tools, report_tool], execute,

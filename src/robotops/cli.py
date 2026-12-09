@@ -5,6 +5,7 @@
 import argparse
 import json
 import sqlite3
+import sys
 from pathlib import Path
 from time import sleep
 
@@ -42,6 +43,11 @@ def main():
     facts.add_argument("--facts-db", type=Path, help="Read-only startup replay source")
     facts.add_argument("--once", action="store_true", help="Investigate one pending or new fact and exit")
     facts.add_argument("--max-model-calls", type=int, default=6, help="Maximum calls per automatic run")
+    confirm = commands.add_parser(
+        "confirm-case", help="Confirm a draft case so it becomes retrievable",
+    )
+    confirm.add_argument("case_id")
+    confirm.add_argument("--valid-days", type=int, default=90)
     run = commands.add_parser(
         "run", usage="robotops run [--restart-on-exit [--verify-topic /TOPIC "
         "[--ros-facts-bin PATH]]] APP_ID -- COMMAND [ARG ...]",
@@ -68,6 +74,18 @@ def main():
         config = Config.load()
         prompt = load_investigation_prompt(config.prompt_version, config.prompts_dir)
         print(json.dumps(prompt.metadata, ensure_ascii=False, indent=2))
+    elif args.command == "confirm-case":
+        from .retrieval import CaseLibrary
+        from .storage import Store
+
+        try:
+            body = CaseLibrary(Store(Config.load().data_dir)).verify(
+                args.case_id, valid_days=args.valid_days,
+            )
+        except (KeyError, ValueError) as exc:
+            print(f"[robotops] {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(body, ensure_ascii=False, indent=2))
     elif args.command == "monitor":
         from .monitor import poll_services
         from .service_manager import SystemdServiceManager

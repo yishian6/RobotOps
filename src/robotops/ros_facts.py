@@ -32,19 +32,34 @@ class FactSource(Model):
     topic: RosTopic
 
 
+class TopicRate(Model):
+    samples: int = Field(ge=2, strict=True)
+    window_ms: int = Field(ge=5000, strict=True)
+    minimum_hz: float = Field(gt=0, le=1000, allow_inf_nan=False)
+
+
 class TopicFact(Model):
     sequence: int = Field(gt=0, le=2**63 - 1, strict=True)
-    kind: Literal["topic_silent", "topic_startup_timeout"]
+    kind: Literal["topic_silent", "topic_startup_timeout", "topic_low_rate"]
     observed_at_ms: int = Field(gt=0, le=253402300799000, strict=True)
     last_message_at_ms: int | None = Field(gt=0, le=253402300799000, strict=True)
-    silent_ms: int = Field(gt=0, strict=True)
+    silent_ms: int = Field(ge=0, strict=True)
     threshold_ms: int = Field(gt=0, strict=True)
+
+    rate: TopicRate | None = None
 
     @model_validator(mode="after")
     def check_silence(self):
         if (self.last_message_at_ms is None) != (self.kind == "topic_startup_timeout"):
             raise ValueError("The observation kind and last message timestamp must agree")
-        if self.silent_ms < self.threshold_ms:
+        if self.kind == "topic_low_rate":
+            if (
+                self.rate is None or self.silent_ms >= self.threshold_ms
+                or self.rate.samples * 1000 >= self.rate.minimum_hz * self.rate.window_ms
+            ):
+                raise ValueError("Invalid low-rate observation")
+            return self
+        if self.rate is not None or self.silent_ms < self.threshold_ms:
             raise ValueError("Silence is below the configured threshold")
         return self
 
@@ -90,9 +105,15 @@ def replay_facts(store: Store, app_id: str, path: Path, *, limit: int = REPLAY_B
     source_fields = source.model_dump()
     imported = 0
     for row in missing:
-        kind = "topic_startup_timeout" if row["last_message_at_ms"] is None else "topic_silent"
-        fact = RosFact.model_validate({**source_fields, **dict(row), "kind": kind})
-        imported += store.ingest_ros_fact(app_id, fact.model_dump()) is not None
+        fields = dict(row)
+        rate = fields.pop("rate", None)
+        if rate is not None:
+            fields["rate"] = json.loads(rate)
+            kind = "topic_low_rate"
+        else:
+            kind = "topic_startup_timeout" if fields["last_message_at_ms"] is None else "topic_silent"
+        fact = RosFact.model_validate({**source_fields, **fields, "kind": kind})
+        imported += store.ingest_ros_fact(app_id, fact.model_dump(exclude_unset=True)) is not None
     return imported
 
 
@@ -209,6 +230,6 @@ def watch_facts(
                         except ValueError as exc:
                             print(f"Invalid ROS 1 observation: {exc}", file=sys.stderr)
                             continue
-                        store.ingest_ros_fact(app_id, fact.model_dump())
+                        store.ingest_ros_fact(app_id, fact.model_dump(exclude_unset=True))
             finally:
                 path.unlink(missing_ok=True)

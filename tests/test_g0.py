@@ -430,7 +430,7 @@ def test_langgraph_executes_real_tools_and_persists_trace(runtime):
     assert snapshot["messages_sha256"] == actual_hash
     assert snapshot["messages"][0]["role"] == "system"
     assert snapshot["tools"][:-1] == [
-        tool for tool in tool_definitions() if tool["function"]["name"] != "inspect_ros_topic"
+        tool for tool in tool_definitions() if tool["function"]["name"] not in {"inspect_ros_topic", "read_knowledge"}
     ]
     assert snapshot["tools"][-1]["function"]["name"] == "submit_report"
     assert protocol[1]["usage"]["prompt_tokens"] == 10
