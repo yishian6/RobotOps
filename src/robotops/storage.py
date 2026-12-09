@@ -176,6 +176,11 @@ class Store:
             if not any(col["name"] == "body" for col in db.execute("PRAGMA table_info(evidence)")):
                 db.execute("ALTER TABLE evidence ADD COLUMN body BLOB")
 
+            if not any(
+                col["name"] == "process_identity" for col in db.execute("PRAGMA table_info(executions)")
+            ):
+                db.execute("ALTER TABLE executions ADD COLUMN process_identity TEXT")
+
     @contextmanager
     def connection(self):
         """
@@ -288,14 +293,7 @@ class Store:
                 return None
             topic = fact["topic"]
             elapsed = fact["silent_ms"]
-            if fact["kind"] == "topic_low_rate":
-                rate = fact["rate"]
-                actual = rate["samples"] * 1000 / rate["window_ms"]
-                symptom = (
-                    f"ROS 1 Topic {topic} received {actual:.2f} Hz, below "
-                    f"{rate['minimum_hz']:g} Hz over {rate['window_ms']} ms"
-                )
-            elif fact["kind"] == "topic_startup_timeout":
+            if fact["kind"] == "topic_startup_timeout":
                 symptom = f"ROS 1 Topic {topic} received no first message within {elapsed} ms of subscribing"
             else:
                 symptom = f"ROS 1 Topic {topic} had no messages for {elapsed} ms"
@@ -316,7 +314,8 @@ class Store:
                 "SELECT r.id, r.incident_id FROM runs r JOIN incidents i ON i.id=r.incident_id "
                 "WHERE i.app_id=? AND r.state='RUNNING' AND ("
                 "EXISTS(SELECT 1 FROM ros_fact_tasks t WHERE t.run_id=r.id) OR "
-                "EXISTS(SELECT 1 FROM console_events c WHERE c.incident_id=i.id))",
+                "EXISTS(SELECT 1 FROM console_events c WHERE c.incident_id=i.id) OR "
+                "EXISTS(SELECT 1 FROM execution_exits e WHERE e.incident_id=i.id))",
                 (app_id,),
             ).fetchall()
             for row in active:
@@ -325,16 +324,18 @@ class Store:
                     (utc_now(), "Automatic ROS investigation was interrupted", row["id"]),
                 )
                 db.execute(
-                    "UPDATE incidents SET state='NEEDS_HUMAN' WHERE id=?", (row["incident_id"],),
+                    "UPDATE incidents SET state='NEEDS_HUMAN' WHERE id=? AND state!='RESOLVED'",
+                    (row["incident_id"],),
                 )
 
     def queued_automatic_incidents(self, app_id: str, *, limit: int = -1) -> list[str]:
-        """Find imported observations whose automatic investigations have not started."""
+        """Find detector events that are still waiting for automatic investigation."""
         with self.connection() as db:
             return [row[0] for row in db.execute(
                 "SELECT i.id FROM incidents i WHERE i.app_id=? AND i.state='OPEN' AND ("
                 "EXISTS(SELECT 1 FROM ros_fact_tasks t WHERE t.incident_id=i.id AND t.run_id IS NULL) OR "
-                "EXISTS(SELECT 1 FROM console_events c WHERE c.incident_id=i.id)) ORDER BY i.rowid LIMIT ?",
+                "EXISTS(SELECT 1 FROM console_events c WHERE c.incident_id=i.id) OR "
+                "EXISTS(SELECT 1 FROM execution_exits e WHERE e.incident_id=i.id)) ORDER BY i.rowid LIMIT ?",
                 (app_id, limit),
             )]
 
@@ -534,6 +535,23 @@ class Store:
                     (execution_id,),
                 )
 
+    def bind_execution_process(self, execution_id: str, identity: dict) -> None:
+        with self.connection() as db:
+            db.execute(
+                "UPDATE executions SET process_identity=? WHERE id=?",
+                (json.dumps(identity), execution_id),
+            )
+
+    def execution(self, execution_id: str) -> dict:
+        with self.connection() as db:
+            row = db.execute("SELECT * FROM executions WHERE id=?", (execution_id,)).fetchone()
+        if row is None:
+            raise KeyError("Execution not found")
+        result = dict(row)
+        identity = result.pop("process_identity")
+        result["identity"] = json.loads(identity) if identity else None
+        return result
+
     def finish_execution(self, execution_id: str, returncode: int) -> None:
         """
             记录本次启动命令的最终退出状态。
@@ -723,9 +741,9 @@ class Store:
                 "SELECT execution_id, pattern, log_offset FROM console_events WHERE incident_id=?",
                 (incident_id,),
             ).fetchone()
-            console_run = None
-            if console_event is not None:
-                console_run = db.execute(
+            execution_run = None
+            if console_event is not None or execution_exit is not None:
+                execution_run = db.execute(
                     "SELECT id, state FROM runs WHERE incident_id=? ORDER BY rowid DESC LIMIT 1",
                     (incident_id,),
                 ).fetchone()
@@ -754,14 +772,16 @@ class Store:
             result["execution_exit"] = dict(execution_exit)
         if console_event is not None:
             result["console_event"] = dict(console_event)
-            result["automatic_run_id"] = console_run["id"] if console_run else None
-            result["automatic_task_state"] = console_run["state"] if console_run else "QUEUED"
         if launch_restart is not None:
             restart = dict(launch_restart)
             acceptance = restart.pop("topic_acceptance")
             if acceptance is not None:
                 restart["topic_acceptance"] = json.loads(acceptance)
             result["launch_restart"] = restart
+        if console_event is not None or execution_exit is not None:
+            result["automatic_run_id"] = execution_run["id"] if execution_run else None
+            if execution_run or result["state"] == "OPEN":
+                result["automatic_task_state"] = execution_run["state"] if execution_run else "QUEUED"
         if fact_task is not None:
             result["ros_fact"] = json.loads(fact_task["fact"])
             result["automatic_run_id"] = fact_task["run_id"]
@@ -814,8 +834,9 @@ class Store:
                     (run_id, incident_id),
                 )
                 if claimed.rowcount != 1 and not db.execute(
-                    "SELECT 1 FROM console_events c JOIN incidents i ON i.id=c.incident_id "
-                    "WHERE i.id=? AND i.state='OPEN'", (incident_id,),
+                    "SELECT 1 FROM incidents i WHERE i.id=? AND i.state='OPEN' AND ("
+                    "EXISTS(SELECT 1 FROM console_events c WHERE c.incident_id=i.id) OR "
+                    "EXISTS(SELECT 1 FROM execution_exits e WHERE e.incident_id=i.id))", (incident_id,),
                 ).fetchone():
                     raise ConflictError("Automatic investigation task already claimed or missing")
             # 和运行插入同事务提交；插入冲突时回滚，事件不会被误标为调查中。
@@ -921,7 +942,7 @@ class Store:
         evidence_id = f"ev-{uuid4().hex}"
         # 拒绝非有限值，避免把 NaN/Infinity 当成正常观测或写出难以跨实现重放的证据。
         body = json.dumps(raw, ensure_ascii=False, allow_nan=False).encode()
-        inline = write_file and tool in {"inspect_process", "query_metrics", "inspect_ros_topic", "pipeline_recovery"}
+        inline = write_file and tool in {"inspect_process", "query_metrics", "inspect_ros_topic", "inspect_execution", "pipeline_recovery"}
         if write_file and not inline:
             path = self.root / "evidence" / f"{evidence_id}.json"
             # 先保存正文，再发布可以回读的证据索引。

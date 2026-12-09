@@ -52,7 +52,7 @@ def topic_fact():
         "source_id": "a" * 32, "app_id": "camera", "topic": "/smoke/output",
         "sequence": 1, "kind": "topic_silent", "observed_at_ms": 1700000003000,
         "last_message_at_ms": 1700000000000, "silent_ms": 3000, "threshold_ms": 2000,
-    }).model_dump(exclude_unset=True)
+    }).model_dump()
 
 
 def _completed(argv, stdout):

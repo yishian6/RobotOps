@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+from time import monotonic, sleep
 
 from fastapi.testclient import TestClient
 
@@ -14,6 +15,34 @@ from robotops.api import create_app
 from robotops.config import Config
 from robotops.runner import MAX_SCAN_LINE_BYTES, ConsoleScanner, normalize_error_patterns
 from robotops.storage import Store
+from robotops.tools import ToolGateway
+
+
+def test_inspect_execution_samples_the_running_command(tmp_path):
+    env = {**os.environ, "ROBOTOPS_DATA_DIR": str(tmp_path)}
+    command = [
+        sys.executable, "-m", "robotops.cli", "run", "--error-pattern", "ERROR", "camera",
+        "--", sys.executable, "-c", "import time; print('ERROR camera'); time.sleep(20)",
+    ]
+    runner = subprocess.Popen(command, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        store = Store(tmp_path)
+        deadline = monotonic() + 8
+        while not (incidents := store.incidents()) and monotonic() < deadline:
+            sleep(0.05)
+        incident, = incidents
+        run_id = store.start_run(incident["id"], "fixture")
+        gateway = ToolGateway(store, None, run_id)
+        result = gateway.execute("inspect_execution", {"sample_seconds": 0.1})
+        assert result["status"] == "ok", result
+        data = result["data"]
+        assert data["process"]["alive"] is True
+        assert data["process"]["pid"] != runner.pid
+        assert data["activity"]["window_seconds"] >= 0.1
+        assert data["activity"]["console_bytes"] == 0
+    finally:
+        runner.terminate()
+        runner.wait(timeout=10)
 
 
 def test_topic_acceptance_closes_only_the_original_incident(tmp_path):

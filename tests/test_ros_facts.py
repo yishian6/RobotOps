@@ -21,6 +21,7 @@ from robotops.models import ApplicationContract, IncidentCreate
 from robotops.probes import RosProbeObserver
 from robotops.retrieval import CaseCreate, CaseLibrary
 from robotops.ros_facts import RosFact, investigate_fact, replay_facts, watch_facts
+from robotops.runner import run_application
 from robotops.storage import Store
 from robotops.tools import ToolGateway
 
@@ -30,7 +31,6 @@ def complete_with_ros_evidence(messages, _tools):
     assert fact["topic"] == "/smoke/output"
     summary = {
         "topic_startup_timeout": "No first message since subscribing",
-        "topic_low_rate": "Topic messages are arriving below the configured rate",
     }.get(fact["kind"], "Topic stopped delivering messages")
     return {"message": {"role": "assistant", "content": json.dumps({
         "status": "needs_human", "summary": summary,
@@ -55,7 +55,7 @@ def topic_fact():
         "source_id": "a" * 32, "app_id": "camera", "topic": "/smoke/output",
         "sequence": 1, "kind": "topic_silent", "observed_at_ms": 1700000003000,
         "last_message_at_ms": 1700000000000, "silent_ms": 3000, "threshold_ms": 2000,
-    }).model_dump(exclude_unset=True)
+    }).model_dump()
 
 
 def test_ros_fact_is_dispatched_once_with_original_evidence(tmp_path, topic_fact, monkeypatch):
@@ -81,7 +81,7 @@ def test_ros_fact_is_dispatched_once_with_original_evidence(tmp_path, topic_fact
     assert len(prompt["skill"]["sha256"]) == 64
     first = ContextSnapshots(store, run["id"]).get(1)
     assert {tool["function"]["name"] for tool in first["tools"]} == {
-        "inspect_ros_topic", "inspect_process", "query_metrics",
+        "inspect_ros_topic", "query_metrics",
         "read_knowledge", "draft_case", "read_evidence", "submit_report",
     }
     assert "## 先查积累的知识" in first["messages"][0]["content"]
@@ -176,14 +176,18 @@ def test_replay_distinguishes_missing_first_message_from_silence(tmp_path, topic
     store.register(ApplicationContract(app_id="camera", components=["camera"]))
     fact_db = tmp_path / "ros-facts.db"
     startup = {**topic_fact, "kind": "topic_startup_timeout", "last_message_at_ms": None}
-    assert RosFact.model_validate(startup).model_dump(exclude_unset=True) == startup
+    assert RosFact.model_validate(startup).model_dump() == startup
     with pytest.raises(ValueError, match="observation kind"):
         RosFact.model_validate({**startup, "last_message_at_ms": topic_fact["last_message_at_ms"]})
     with pytest.raises(ValueError, match="observation kind"):
         RosFact.model_validate({**topic_fact, "last_message_at_ms": None})
     with pytest.raises(ValueError, match="below the configured threshold"):
         RosFact.model_validate({**startup, "silent_ms": 1})
-    write_fact_database(fact_db, startup, (1,))
+    write_fact_database(fact_db, startup, (1, 2))
+    with closing(sqlite3.connect(fact_db)) as db, db:
+        db.execute("ALTER TABLE topic_silences ADD COLUMN rate TEXT")
+        db.execute("UPDATE topic_silences SET rate='{}' WHERE sequence=1")
+    startup["sequence"] = 2
     assert replay_facts(store, "camera", fact_db) == 1
     assert store.ingest_ros_fact("camera", startup) is None
     incident, = store.incidents()
@@ -220,21 +224,39 @@ def test_worker_replays_missing_facts_and_pending_tasks_after_restart(tmp_path, 
     assert len(store.incidents()) == 3
 
 
-def test_worker_investigates_console_event_without_datagram(tmp_path, monkeypatch):
+@pytest.mark.parametrize("event", ["console_event", "execution_exit"])
+def test_worker_investigates_runner_event_without_datagram(tmp_path, monkeypatch, event):
     store = Store(tmp_path)
-    store.start_execution("camera", "exec-camera")
-    log = b"ERROR camera disconnected\n"
-    (tmp_path / "executions").mkdir()
-    (tmp_path / "executions" / "exec-camera.log").write_bytes(log)
-    incident_id = store.record_console_error("exec-camera", "ERROR", len(log))
+    command = [sys.executable, "-c", "print('ERROR camera disconnected'); raise SystemExit(17)"]
+    if event == "console_event":
+        command[-1] = "print('ERROR camera disconnected')"
+    options = {"error_patterns": ["ERROR"]} if event == "console_event" else {}
+    assert run_application(store, "camera", command, **options) == (0 if options else 17)
+    registered, = store.incidents()
+    incident_id = registered["id"]
+    assert event in store.incident(incident_id)
 
     class ConsoleClient:
         def __init__(self, _config):
             pass
 
         def complete(self, messages, tools):
-            if messages[-1]["role"] == "tool":
-                evidence_id = json.loads(messages[-1]["content"])["evidence_id"]
+            used = [message for message in messages if message["role"] == "tool"]
+            assert "沿当前执行实例排查" in messages[0]["content"]
+            if not used:
+                assert "inspect_execution" in {tool["function"]["name"] for tool in tools}
+                return {"message": {"role": "assistant", "tool_calls": [{
+                    "id": "execution", "type": "function",
+                    "function": {"name": "inspect_execution", "arguments": "{}"},
+                }]}}
+            if len(used) == 1:
+                data = json.loads(used[0]["content"])["data"]
+                assert data["process"]["alive"] is False
+                assert data["execution"]["returncode"] == (0 if options else 17)
+            else:
+                observation = json.loads(messages[-1]["content"])
+                assert "ERROR camera disconnected" in json.dumps(observation["data"])
+                evidence_id = observation["evidence_id"]
                 return {"message": {"role": "assistant", "content": json.dumps({
                     "status": "needs_human", "summary": "连接状态有待验证",
                     "recommended_action": {
@@ -308,7 +330,7 @@ def test_fallback_report_cites_trigger_observation(
         if [tool["function"]["name"] for tool in tools] == ["submit_report"]:
             raise ModelError("Model could not finish the report")
         expected = {
-            "inspect_ros_topic", "inspect_process", "query_metrics",
+            "inspect_ros_topic", "query_metrics",
             "draft_case", "read_evidence", "submit_report",
         }
         if has_cases:
@@ -476,7 +498,7 @@ def test_collector_upgrades_legacy_facts_without_reusing_sequences(tmp_path, top
     not os.environ.get("ROBOTOPS_ROS1_FACTS_BIN"),
     reason="Requires a built collector and a sourced ROS 1 Noetic environment",
 )
-@pytest.mark.parametrize("scenario", ["default", "first-message-on-time", "startup-timeout", "low-rate"])
+@pytest.mark.parametrize("scenario", ["default", "first-message-on-time", "startup-timeout"])
 def test_live_ros1_dual_database_chain(tmp_path, monkeypatch, capsys, scenario):
     binary = Path(os.environ["ROBOTOPS_ROS1_FACTS_BIN"]).resolve(strict=True)
     fact_db = tmp_path / "ros-facts.db"
@@ -539,7 +561,7 @@ while not rospy.is_shutdown():
         pub.publish("fixture output")
         if pub.get_num_connections():
             (root / "ready").touch()
-    time.sleep(0.2 if (root / "slow").exists() else 0.025)
+    time.sleep(0.025)
 """
         pause = tmp_path / "pause"
         pause.touch()
@@ -551,9 +573,6 @@ while not rospy.is_shutdown():
             pause.unlink()
         if scenario == "startup-timeout":
             command += ["--startup-timeout-ms", "700"]
-        if scenario == "low-rate":
-            command += ["_min_output_hz:=20.0"]
-            pause.unlink()
         collector = launch(command, "collector")
 
         if scenario == "default":
@@ -562,22 +581,15 @@ while not rospy.is_shutdown():
             pause.unlink()
         if scenario != "startup-timeout":
             wait_until((tmp_path / "ready").exists)
-            if scenario == "low-rate":
-                sleep(5.2)
-                assert not store.incidents()
-                (tmp_path / "slow").touch()
-            else:
-                sleep(0.1)
-                assert not store.incidents()
-                pause.touch()
+            sleep(0.1)
+            assert not store.incidents()
+            pause.touch()
 
-        assert task.result(timeout=12) == 0
+        assert task.result(timeout=10) == 0
         assert publisher.poll() is None and collector.poll() is None and master.poll() is None
         run = json.loads(capsys.readouterr().out)
         assert run["state"] == "COMPLETED"
-        expected_kind = {
-            "startup-timeout": "topic_startup_timeout", "low-rate": "topic_low_rate",
-        }.get(scenario, "topic_silent")
+        expected_kind = "topic_startup_timeout" if scenario == "startup-timeout" else "topic_silent"
         prompt, = (event for event in store.trace(run["id"]) if event["type"] == "prompt")
         assert prompt["skill"]["name"] == "ros1-topic-silence"
         evidence_id, = run["report"]["hypotheses"][0]["evidence_ids"]
@@ -596,20 +608,8 @@ while not rospy.is_shutdown():
                 assert fact["last_message_at_ms"] is None and fact["threshold_ms"] == 700
             else:
                 assert fact["last_message_at_ms"] > 0 and fact["threshold_ms"] == 500
-            fields = dict(fact)
-            rate = fields.pop("rate")
-            if scenario == "low-rate":
-                fields["rate"] = json.loads(rate)
-                assert 3 <= fields["rate"]["samples"] * 1000 / fields["rate"]["window_ms"] <= 8
-                assert fields["rate"]["minimum_hz"] == 20
-                assert fact["silent_ms"] < fact["threshold_ms"]
-                replay_store = Store(tmp_path / "replay-platform")
-                replay_store.register(ApplicationContract(app_id="camera", components=["camera"]))
-                assert replay_facts(replay_store, "camera", fact_db) == 1
-                replay_id, = replay_store.queued_automatic_incidents("camera")
-                assert replay_store.incident(replay_id)["ros_fact"] == observation
             assert observation == {
-                **fields, "source_id": source["id"], "app_id": source["app"],
+                **dict(fact), "source_id": source["id"], "app_id": source["app"],
                 "topic": source["topic"], "kind": expected_kind,
             }
             assert database.execute(

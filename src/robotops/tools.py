@@ -6,6 +6,8 @@ import hashlib
 import json
 from collections.abc import Collection
 from datetime import datetime
+from pathlib import Path
+from time import monotonic, sleep
 from typing import Annotated
 
 from pydantic import AwareDatetime, Field, TypeAdapter, ValidationError
@@ -18,6 +20,7 @@ from .observations import (
     ObservationSource,
     ObservationUnavailable,
     log_rows_key,
+    process_info,
     window_diagnostic_fields,
 )
 from .probes import run_command
@@ -219,6 +222,11 @@ class CaseArgs(Model):
 TOOL_SPECS = {
     "inspect_ros_topic": (NoArgs, "查询本次故障 Topic 在 ROS Master 上登记的发布者、订阅者和消息类型。"
                           "登记不证明节点仍存活或消息仍在到达。"),
+    "inspect_execution": (
+        MetricArgs,
+        "检查故障关联的启动实例，读取退出码、进程状态、内存和短窗口 CPU/日志写入变化。"
+        "ROS launch 场景读取启动器及已记录的节点退出信息，CPU 或日志无变化不能单独证明卡死。",
+    ),
     "get_application_contract": (NoArgs, "读取本次事件的应用契约、组件和健康标准。"),
     "inspect_process": (NoArgs, "检查受管组件的真实进程状态、启动实例、内存与遥测。"),
     "query_metrics": (
@@ -256,7 +264,9 @@ TOOL_SPECS = {
         "已经可以交报告时直接提交。成功回执只包含记忆版本和受保护引用。",
     ),
 }
-DIRECT_OBSERVATION_TOOLS = {"inspect_process", "query_metrics", "search_logs", "get_recent_config_changes"}
+DIRECT_OBSERVATION_TOOLS = {
+    "inspect_execution", "inspect_process", "query_metrics", "search_logs", "get_recent_config_changes",
+}
 # 能"确认"假设的证据工具：必须是真正查了现场的探针。
 # 触发观测（ros1_topic_observation）、退出记录、历史案例和应用契约只能说明现象或方向。
 CONFIRMABLE_OBSERVATION_TOOLS = DIRECT_OBSERVATION_TOOLS | {"inspect_ros_topic"}
@@ -399,6 +409,8 @@ class ToolGateway:
         try:
             if name == "get_application_contract":
                 data = self.store.contract(self.incident["app_id"])
+            elif name == "inspect_execution":
+                data = self._inspect_execution(args.sample_seconds)
             elif name == "inspect_ros_topic":
                 fact = self.incident.get("ros_fact")
                 if fact is None:
@@ -481,6 +493,45 @@ class ToolGateway:
                 entry = {"id": evidence_id, "tool": name, "raw": raw}
                 return _log_view(payload, entry, log_key, preview, page)
         return result
+
+    def _inspect_execution(self, sample_seconds: float) -> dict:
+        exit_event = self.incident.get("execution_exit")
+        event = exit_event or self.incident.get("console_event")
+        if event is None:
+            raise ObservationUnavailable("No Runner execution is bound to this event")
+        execution_id = event["execution_id"]
+        execution = self.store.execution(execution_id)
+        identity = execution.pop("identity")
+        result = {"source": "runner", "execution": execution, "exit_event": exit_event}
+        if execution["finished_at"] is not None:
+            return {**result, "process": {"alive": False}}
+        if identity is None:
+            return {**result, "process": {"alive": None}, "note": "No recorded process identity"}
+
+        boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        if boot_id != identity["boot_id"]:
+            return {**result, "process": {"alive": False}, "note": "Host has rebooted"}
+
+        log = self.store.root / "executions" / f"{execution_id}.log"
+        before = process_info(identity["pid"])
+        if before.get("start_ticks") != identity["start_ticks"] or not before["alive"]:
+            return {**result, "process": {"alive": False}}
+        before_size = log.stat().st_size
+        started = monotonic()
+        sleep(sample_seconds)
+        after = process_info(identity["pid"])
+        if after.get("start_ticks") != identity["start_ticks"] or not after["alive"]:
+            execution = self.store.execution(execution_id)
+            execution.pop("identity")
+            return {**result, "execution": execution, "process": {"alive": False}}
+        return {
+            **result, "process": after,
+            "activity": {
+                "window_seconds": monotonic() - started,
+                "cpu_seconds": after["cpu_time_seconds"] - before["cpu_time_seconds"],
+                "console_bytes": log.stat().st_size - before_size,
+            },
+        }
 
     def _read_evidence(self, args: EvidenceArgs) -> dict:
         cache = self.store.evidence_page_cache

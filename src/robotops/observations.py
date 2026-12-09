@@ -2,7 +2,9 @@
     核心与具体运行环境之间的只读边界，核心无需知道示例文件或 ROS 对象。
 """
 
+import os
 from datetime import datetime
+from pathlib import Path
 from typing import Protocol
 
 # 上下文按显式组件名和实例 ID 标记旧证据。两者必须成对保留，不能只依赖外层字典键。
@@ -168,3 +170,35 @@ class ObservationSource(Protocol):
                 dict: 由实现方提供的近期配置变更及当前可观察版本信息。
         """
         ...
+
+
+def process_info(pid: int):
+    """
+        读取受管 PID 的 /proc 信息，返回存活状态、启动标识、内存和累计 CPU 时间。
+
+        调用者仅传入本会话拥有的 PID。start_ticks 用来识别同一 PID 被其他进程复用；
+        Z/X 状态视为已退出，CPU 时间是累计秒数而不是 CPU 使用率百分比。
+        进程在读取前消失时返回 alive=False，其余文件访问错误交给上层处理。
+
+        Args:
+            pid (int): 本管理器持有的 Linux 子进程 PID；不能用任意外部 PID 作为处置目标。
+
+        Returns:
+            dict: 存活时返回启动标识、RSS 字节数与累计 CPU 秒数；进程消失时含 alive=False。
+    """
+    try:
+        # comm 字段在括号中，可能包含空格；先从最后一个右括号切分再按固定字段取值。
+        stat = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        # 切掉 pid/comm 后下标 0 对应内核字段 3：19 是启动 ticks，21 是 RSS 页数。
+        # RSS 乘页大小变字节，用户态/内核态 CPU ticks 除时钟频率变累计秒数，而非使用率。
+        rss = int(stat[21]) * os.sysconf("SC_PAGE_SIZE")
+        return {
+            "pid": pid,
+            "alive": stat[0] not in {"Z", "X"},
+            "state": stat[0],
+            "start_ticks": stat[19],
+            "rss_bytes": rss,
+            "cpu_time_seconds": (int(stat[11]) + int(stat[12])) / os.sysconf("SC_CLK_TCK"),
+        }
+    except (FileNotFoundError, ProcessLookupError):
+        return {"pid": pid, "alive": False}

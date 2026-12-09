@@ -20,6 +20,7 @@ from uuid import uuid4
 from pydantic import TypeAdapter
 
 from .models import HealthContract, RosTopic
+from .observations import process_info
 from .storage import Store
 
 LAUNCH_STABILITY_SECONDS = 5
@@ -385,6 +386,15 @@ def _run_once(
             stop(pending_signal, None)
         try:
             stream = resources.enter_context(process.stdout)
+            try:
+                ticks = process_info(process.pid).get("start_ticks")
+                boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+            except OSError:
+                ticks = None
+            if ticks is not None:
+                store.bind_execution_process(execution_id, {
+                    "pid": process.pid, "start_ticks": ticks, "boot_id": boot_id,
+                })
             os.set_blocking(stream.fileno(), False)
             selector.register(stream, selectors.EVENT_READ)
             while True:
