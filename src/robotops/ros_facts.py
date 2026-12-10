@@ -126,13 +126,14 @@ def bind_fact_socket(listener: socket.socket, path: Path) -> None:
 
 def investigate_fact(
     store: Store, config: Config, incident_id: str, complete, max_model_calls: int,
+    *, enable_skills: bool = True,
 ) -> dict | None:
     prompt = load_investigation_prompt(config.prompt_version, config.prompts_dir)
     try:
         result = investigate(
             store, None, incident_id, complete, config.model, prompt,
             config.context_strategy, automatic=True, max_model_calls=max_model_calls,
-            context_window=config.context_window,
+            context_window=config.context_window, enable_skills=enable_skills,
         )
         from .agent.actions import execute_action
 
@@ -145,7 +146,7 @@ def investigate_fact(
 
 def watch_facts(
     config: Config, app_id: str, socket_path: Path | None, *, once: bool, max_model_calls: int,
-    facts_db: Path | None = None,
+    facts_db: Path | None = None, enable_skills: bool = True,
 ) -> int:
     """Receive live observations while a single background worker handles investigations."""
     store = Store(config.data_dir, redis_cache_url=config.redis_cache_url)
@@ -162,7 +163,10 @@ def watch_facts(
 
     def run_and_print(incident_id):
         try:
-            result = investigate_fact(store, config, incident_id, complete, max_model_calls)
+            result = investigate_fact(
+                store, config, incident_id, complete, max_model_calls,
+                enable_skills=enable_skills,
+            )
         except (OSError, ValueError) as exc:
             print(f"ROS 1 investigation unavailable: {exc}", file=sys.stderr)
             return False

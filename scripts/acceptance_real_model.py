@@ -4,6 +4,7 @@
     用法：
         .venv/bin/python scripts/acceptance_real_model.py            # 两个场景
         .venv/bin/python scripts/acceptance_real_model.py --scenario console
+        .venv/bin/python scripts/acceptance_real_model.py --skills both --repeats 2
 
     产物写到 data/acceptance/<时间戳>/<场景>/：summary.json、report.md、runner.log。
     需要 .env 里的 DEEPSEEK_API_KEY 和可用的真实模型网络。
@@ -67,9 +68,11 @@ def wait_incident(store: Store, predicate, timeout: float = 30.0) -> dict:
     raise TimeoutError("Timed out waiting for detector incident")
 
 
-def run_worker(root: Path, env: dict[str, str]) -> subprocess.CompletedProcess:
-    """在指定数据目录跑一次自动调查（--once）。"""
+def run_worker(root: Path, env: dict[str, str], skills: bool) -> subprocess.CompletedProcess:
+    """在指定数据目录跑一次自动调查（--once）；skills=False 用于 A/B 基线。"""
     command = CLI + ["watch-ros-facts", "camera", "--once", "--max-model-calls", "6"]
+    if not skills:
+        command.append("--no-skills")
     return subprocess.run(
         command, cwd=ROOT, env={**env, "ROBOTOPS_DATA_DIR": str(root)},
         capture_output=True, text=True, timeout=300,
@@ -85,7 +88,13 @@ def collect(store: Store, incident: dict) -> dict:
     trace = store.trace(run_id)
     tools = [event for event in trace if event.get("type") == "tool"]
     models = [event for event in trace if event.get("type") == "model"]
+    prompt = next((event for event in trace if event.get("type") == "prompt"), {})
     calls = [event.get("tool") for event in tools]
+    tool_errors = [
+        (event.get("result") or {}).get("error") for event in tools
+        if (event.get("result") or {}).get("status") == "error"
+    ]
+    tokens = sum((event.get("usage") or {}).get("total_tokens") or 0 for event in models)
     submit_results = [
         (event.get("result") or {}).get("status") for event in tools
         if event.get("tool") == "submit_report"
@@ -120,6 +129,10 @@ def collect(store: Store, incident: dict) -> dict:
         "report_status": report.get("status"),
         "summary": report.get("summary"),
         "recommended_action": report.get("recommended_action"),
+        "action": (report.get("recommended_action") or {}).get("kind"),
+        "skill": (prompt.get("skill") or {}).get("name"),
+        "tool_errors": tool_errors,
+        "tokens": tokens,
         "evidence_cited": sorted(cited_tools),
         "tools_called": calls,
         "model_submitted": "submit_report" in calls,
@@ -132,7 +145,7 @@ def collect(store: Store, incident: dict) -> dict:
     }
 
 
-def scenario_console(root: Path, env: dict[str, str], artifacts: Path) -> dict:
+def scenario_console(root: Path, env: dict[str, str], artifacts: Path, skills: bool) -> dict:
     """进程存活、控制台报错：事件创建后进程仍在跑，再启动调查。"""
     store = Store(root)
     store.register(ApplicationContract(
@@ -147,7 +160,7 @@ def scenario_console(root: Path, env: dict[str, str], artifacts: Path) -> dict:
     )
     try:
         incident = wait_incident(store, lambda event: "console_event" in event)
-        result = run_worker(root, env)
+        result = run_worker(root, env, skills)
         summary = collect(store, store.incident(incident["id"]))
         summary["worker_returncode"] = result.returncode
         summary["worker_stdout"] = result.stdout[-2000:]
@@ -162,7 +175,7 @@ def scenario_console(root: Path, env: dict[str, str], artifacts: Path) -> dict:
         log.close()
 
 
-def scenario_exit(root: Path, env: dict[str, str], artifacts: Path) -> dict:
+def scenario_exit(root: Path, env: dict[str, str], artifacts: Path, skills: bool) -> dict:
     """异常退出：Runner 记录退出后，启动调查。"""
     store = Store(root)
     store.register(ApplicationContract(
@@ -178,7 +191,7 @@ def scenario_exit(root: Path, env: dict[str, str], artifacts: Path) -> dict:
     if completed.returncode != 17:
         return {"error": f"Runner returned {completed.returncode}, expected 17"}
     incident = wait_incident(store, lambda event: "execution_exit" in event)
-    result = run_worker(root, env)
+    result = run_worker(root, env, skills)
     summary = collect(store, store.incident(incident["id"]))
     summary["worker_returncode"] = result.returncode
     summary["worker_stdout"] = result.stdout[-2000:]
@@ -205,6 +218,9 @@ def report_case(name: str, summary: dict, artifacts: Path) -> None:
     print("提交报告:", summary.get("submit_results"),
           "| 提交错误:", summary.get("submit_errors"),
           "| 引用证据来源:", summary.get("evidence_cited"))
+    print("Skill:", summary.get("skill"), "| 动作:", summary.get("action"),
+          "| 无效调用:", len(summary.get("tool_errors") or []),
+          "| tokens:", summary.get("tokens"))
     print("进程状态:", summary.get("inspect_execution_states"),
           "| 引用日志行数:", summary.get("cited_log_lines"))
     print("报告摘要:", (summary.get("summary") or "")[:160])
@@ -229,30 +245,76 @@ def acceptance_errors(name: str, summary: dict) -> list[str]:
     return errors
 
 
+def summarize_ab(results: dict[str, dict]) -> dict[str, dict]:
+    """按是否加载 Skill 聚合诊断、动作、调用和无效调用。"""
+    rows = {}
+    for enabled in (False, True):
+        subset = [result for result in results.values() if result.get("skills") is enabled]
+        if not subset:
+            continue
+        actions = {}
+        for result in subset:
+            action = result.get("action")
+            actions[action] = actions.get(action, 0) + 1
+        rows["skills" if enabled else "baseline"] = {
+            "runs": len(subset),
+            "completed": sum(result.get("state") == "COMPLETED" for result in subset),
+            "submitted": sum("ok" in result.get("submit_results", []) for result in subset),
+            "actions": actions,
+            "avg_model_calls": round(
+                sum(result.get("model_calls") or 0 for result in subset) / len(subset), 1,
+            ),
+            "tool_errors": sum(len(result.get("tool_errors") or []) for result in subset),
+            "tokens": sum(result.get("tokens") or 0 for result in subset),
+            "skill_loaded": sum(bool(result.get("skill")) for result in subset),
+        }
+    return rows
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="RobotOps 真实模型验收")
     parser.add_argument("--scenario", choices=["console", "exit", "both"], default="both")
+    parser.add_argument("--skills", choices=["on", "off", "both"], default="on",
+                        help="on 验收；off/both 用于 Skill A/B，对照失败不返回非零")
+    parser.add_argument("--repeats", type=int, default=1)
     args = parser.parse_args()
+    if args.repeats < 1:
+        parser.error("--repeats must be positive")
     env = load_env()
     if not env.get("DEEPSEEK_API_KEY"):
         print("DEEPSEEK_API_KEY is missing; fill .env first", file=sys.stderr)
         return 2
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     base = ROOT / "data" / "acceptance" / stamp
+    modes = {"on": [True], "off": [False], "both": [False, True]}[args.skills]
     results = {}
     for name, runner in (("console", scenario_console), ("exit", scenario_exit)):
         if args.scenario not in (name, "both"):
             continue
-        root = base / name
-        artifacts = root / "artifacts"
-        artifacts.mkdir(parents=True, exist_ok=True)
-        results[name] = runner(root, env, artifacts)
-        results[name]["acceptance_errors"] = acceptance_errors(name, results[name])
-        report_case(name, results[name], artifacts)
-        for error in results[name]["acceptance_errors"]:
-            print("验收失败:", error, file=sys.stderr)
+        for enabled in modes:
+            for repeat in range(1, args.repeats + 1):
+                label = f"{name}-{'skills' if enabled else 'baseline'}-{repeat}"
+                root = base / label
+                artifacts = root / "artifacts"
+                artifacts.mkdir(parents=True, exist_ok=True)
+                summary = runner(root, env, artifacts, enabled)
+                summary.update(skills=enabled, scenario=name)
+                summary["acceptance_errors"] = acceptance_errors(name, summary)
+                report_case(label, summary, artifacts)
+                results[label] = summary
+                for error in summary["acceptance_errors"]:
+                    print("验收失败:", error, file=sys.stderr)
+    ab = summarize_ab(results)
+    if ab:
+        (base / "ab_summary.json").write_text(
+            json.dumps(ab, ensure_ascii=False, indent=2), encoding="utf-8",
+        )
+        print("\n=== Skill A/B ===")
+        for mode, row in ab.items():
+            print(mode, json.dumps(row, ensure_ascii=False))
     print(f"\n产物目录: {base}")
-    return int(any(result["acceptance_errors"] for result in results.values()))
+    failed = any(result["acceptance_errors"] for result in results.values())
+    return int(failed) if args.skills == "on" else 0
 
 
 if __name__ == "__main__":

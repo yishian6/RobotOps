@@ -43,6 +43,7 @@ def main():
     facts.add_argument("--facts-db", type=Path, help="Read-only startup replay source")
     facts.add_argument("--once", action="store_true", help="Investigate one pending or new fact and exit")
     facts.add_argument("--max-model-calls", type=int, default=6, help="Maximum calls per automatic run")
+    facts.add_argument("--no-skills", action="store_true", help="Load no incident playbook (A/B experiments)")
     confirm = commands.add_parser(
         "confirm-case", help="Confirm a draft case so it becomes retrievable",
     )
@@ -115,6 +116,7 @@ def main():
             return watch_facts(
                 Config.load(), args.app_id, args.socket, once=args.once,
                 max_model_calls=args.max_model_calls, facts_db=args.facts_db,
+                enable_skills=not args.no_skills,
             )
         except KeyboardInterrupt:
             return
