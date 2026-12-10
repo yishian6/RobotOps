@@ -16,6 +16,28 @@ RobotOps 在机器人主机上运行。**C++ 负责 ROS 1 感知和 Topic 验收
 
 ### 恢复如何验收
 
+应用契约可以通过 `recovery_actions` 登记固定的动作和验收命令。自动调查完成后，Agent 可选择动作名称与目标组件；Python 只执行登记的参数列表，随后执行验收命令。两者退出码均为零时记录 `PASSED` 并关闭事件，否则记录失败。每个事件最多执行一次，回执可在事件详情的 `action_receipt` 查看。动作和验收命令需使用绝对路径，不经过 shell；验收命令应检查真实业务，而非只检查进程是否启动。
+
+例如在登记应用的 JSON 中增加：
+
+```json
+{
+  "app_id": "camera",
+  "components": ["camera"],
+  "recovery_actions": {
+    "reconnect": {
+      "target": "camera",
+      "description": "设备断连时重新连接相机",
+      "command": ["/opt/camera/bin/reconnect"],
+      "verify": ["/opt/camera/bin/check-frames"],
+      "timeout_seconds": 30
+    }
+  }
+}
+```
+
+上述路径仅为格式示例，必须替换为实际安装且受信任的程序。Agent 只看到动作名称、目标和描述，不能自选命令或参数。已登记恢复动作的应用不能同时使用 `--restart-on-exit`。
+
 操作员通过 `--restart-on-exit` 授权 Runner 在指定 launch 异常退出后按原参数重启一次。新实例先过进程稳定检查，启用 `--verify-topic` 时再由 C++ 验收同一发布节点在原 Topic 上的连续新消息。业务验收 `PASSED` 后，Python 保存回执并关闭关联退出事件。
 
 ### 主要模块与存储

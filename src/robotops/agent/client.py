@@ -219,7 +219,14 @@ class DeepSeekClient:
                         http_async_client=async_http,
                         extra_body={"thinking": {"type": "disabled"}},
                     )
-                    bound = model.bind_tools(tools) if tools else model
+                    if (
+                        len(tools) == 1
+                        and tools[0]["function"]["name"] == "submit_report"
+                    ):
+                        # 收尾轮只有报告工具：从协议层强制选择它，避免模型继续调别的工具。
+                        bound = model.bind_tools(tools, tool_choice="required")
+                    else:
+                        bound = model.bind_tools(tools) if tools else model
                     # 字典消息转换器会立即解析 arguments，遇到上轮坏 JSON 就拒绝整个请求。
                     # AIMessage 则将坏参数保留为 invalid_tool_calls，让下一轮仍能收到网关的修正反馈。
                     history = [

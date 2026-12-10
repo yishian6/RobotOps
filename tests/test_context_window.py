@@ -109,7 +109,7 @@ def test_sdk_long_investigation_keeps_tool_pairs_and_retrievable_evidence(tmp_pa
     assert len(store.read_evidence(run["id"], references[1])["raw"]["data"]["lines"]) == 110
 
 
-@pytest.mark.parametrize("input_limit, expected_requests", [(6000, 1), (500, 0)])
+@pytest.mark.parametrize("input_limit, expected_requests", [(7000, 1), (500, 0)])
 def test_context_window_switches_to_report_only_or_finishes_locally(
     tmp_path, input_limit, expected_requests,
 ):

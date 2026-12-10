@@ -57,12 +57,15 @@ def _remaining_time(deadline: float | None) -> float | None:
     return seconds
 
 
-def _tool_arguments(raw: str) -> dict | None:
+def _tool_arguments(raw: str) -> tuple[dict | None, str | None]:
+    """解析工具参数；失败时返回原因，让模型能在下一轮自行修正。"""
     try:
         arguments = json.loads(raw)
-    except (ValueError, TypeError):
-        return None
-    return arguments if isinstance(arguments, dict) else None
+    except (ValueError, TypeError) as exc:
+        return None, f"{exc}"
+    if not isinstance(arguments, dict):
+        return None, "Tool arguments must be a JSON object"
+    return arguments, None
 
 
 @dataclass(frozen=True)
@@ -152,18 +155,19 @@ class InvestigationGraph:
             if reason is None:
                 return tools
             tool, = (tool for tool in tools if tool["function"]["name"] == final_tool)
-            function = tool["function"]
-            instruction = {
-                "model_call_budget": " 本轮是最后一次模型请求。",
-                "no_progress": " 连续查询未获得新线索，请结束调查。",
-                "no_available_observations": " 触发证据已随任务给出。当前没有适用的历史案例或可补采的现场工具。",
-                "context_window": " 上下文已达到工作窗口，请结束调查。",
-            }.get(reason, "")
-            return [{**tool, "function": {
-                **function,
-                "description": function["description"] + instruction + " 请根据已有证据"
-                "提交结果，明确标出缺少实测的结论和待查项。",
-            }}]
+            return [tool]
+
+        def closing_view(base):
+            reminder = f"本轮只调用 {final_tool} 提交报告；证据不足时说明待查项。"
+            if base[-1]["role"] == "tool":
+                try:
+                    content = json.loads(base[-1]["content"])
+                except (TypeError, ValueError):
+                    content = None
+                if isinstance(content, dict):
+                    content["closing_instruction"] = reminder
+                    return [*base[:-1], {**base[-1], "content": json.dumps(content, ensure_ascii=False)}]
+            return [{**base[0], "content": base[0]["content"] + "\n" + reminder}, *base[1:]]
 
         def prepare_request(state, retry_limit):
             nonlocal closing, context_sequence
@@ -190,6 +194,8 @@ class InvestigationGraph:
                 base, manifest = assemble(history, memory, self.context_strategy)
                 assembled = manifest.copy()
                 available = request_tools(closing)
+                if closing is not None and retry_limit is None:
+                    base = closing_view(base)
                 outgoing, window_audit = fit_context_window(
                     history, base, available, memory, manifest, self.context_window,
                     retry_limit=retry_limit,
@@ -199,6 +205,7 @@ class InvestigationGraph:
                     closing = "context_window"
                     available = request_tools(closing)
                     manifest = assembled
+                    base = closing_view(base)
                     outgoing, window_audit = fit_context_window(
                         history, base, available, memory, manifest, self.context_window,
                     )
@@ -286,9 +293,12 @@ class InvestigationGraph:
                     raise ModelError("Unsupported tool call type")
                 function = call["function"]
                 name = function["name"]
-                arguments = _tool_arguments(function["arguments"])
+                arguments, parse_error = _tool_arguments(function["arguments"])
                 if arguments is None:
-                    result = {"status": "error", "error": "Tool arguments must be a JSON object"}
+                    result = {
+                        "status": "error",
+                        "error": f"Tool arguments are not valid JSON: {parse_error}",
+                    }
                 elif name == final_tool and len(calls) != 1:
                     result = {"status": "error", "error": "Submit the finding in a separate call"}
                 elif name == final_tool:

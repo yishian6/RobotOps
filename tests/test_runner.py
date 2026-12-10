@@ -208,6 +208,7 @@ def test_console_error_creates_one_incident_with_retrievable_log(tmp_path):
     logs = store.execution_logs(incident_id)
     assert logs["pattern"] == "calibration failed"
     assert logs["lines"] == ["normal", "Calibration FAILED"]
+    assert "不能用于判断事件后的日志" in logs["note"]
     assert store.incident(incident_id)["console_event"]["log_offset"] == len(
         b"normal\nCalibration FAILED\n"
     )

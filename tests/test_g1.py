@@ -194,7 +194,7 @@ def test_log_query_reuses_complete_scan_and_can_read_fresh_logs(investigation):
     assert previous["evidence_id"] == complete["evidence_id"]
     assert previous["observed_at"] == complete["observed_at"]
     assert observer.calls == len(store.evidence_ids(run_id)) == 2
-    assert "data" not in previous
+    assert previous["data"]["rows"] == [{"message": "log-2"}]
     assert gateway.execute("search_logs", {"refresh": True})["status"] == "error"
     old_start = datetime.fromisoformat(complete["observed_at"]) - timedelta(seconds=1)
     assert gateway.execute("search_logs", {"since": old_start.isoformat()}) == previous

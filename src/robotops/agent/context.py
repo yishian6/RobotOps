@@ -339,7 +339,7 @@ def assemble(
     initial = json.loads(source[1]["content"]) if source[1]["content"].startswith("{") else {}
     if "contract" in initial:
         manifest["dependency_scope"] = ApplicationContract.model_validate(
-            initial["contract"]
+            {**initial["contract"], "recovery_actions": {}}
         ).dependency_scope(memory["memory"]["focus_components"])
 
     outgoing = source

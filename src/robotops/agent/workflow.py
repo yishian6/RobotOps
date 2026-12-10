@@ -31,6 +31,7 @@ _REPORT_INSTRUCTION = (
     "先查能区分故障假设的现场观测。初始消息已有应用契约。历史案例和工作记忆按需使用。"
     "完整日志已经查过时，只为验证新的时间范围或新线索再查。"
     "能说明故障现象、范围和下一步时，跳过记忆更新，直接通过 submit_report 提交。"
+    "工具参数必须是合法 JSON：字段内不要使用未转义的英文双引号，需要强调时用「」或单引号。"
     "未证实的机制列为待查。"
 )
 _FIRST_SAMPLE_STALL = re.compile(
@@ -122,6 +123,7 @@ def _validate_report(
     visible_evidence: set[str] | None,
     required_evidence_id: str | None,
     topic_recovery_passed: bool = False,
+    recovery_actions: dict[str, str] | None = None,
 ) -> dict:
     """按当前角色可见的证据和应用契约校验报告。"""
     try:
@@ -151,20 +153,27 @@ def _validate_report(
                 "not a silence or exit record"
             )
     action = validated.recommended_action
+    if action.kind == "run_action" and (recovery_actions or {}).get(action.action) != action.target:
+        raise ModelError("恢复动作或目标未登记在当前应用契约中。")
     if action.target and action.target not in components:
         raise ModelError("Model suggested a target outside the application contract")
-    if action.kind == "restart_application":
+    if action.kind in {"restart_application", "run_action"}:
         if topic_recovery_passed:
             raise ModelError("原事件的 Topic 已通过恢复验收，请复核回执并避免重复建议重启。")
         if not any(
-            observations[eid]["tool"] in {"inspect_process", "query_metrics", "search_logs"}
+            observations[eid]["tool"] in {
+                "inspect_process", "query_metrics", "search_logs", "inspect_execution",
+            }
             and observations[eid]["raw"].get("status") == "ok"
             and (observations[eid]["raw"].get("data") or {}).get("source") != "rosnode list"
             for eid in action.evidence_ids
         ):
-            raise ModelError("重启建议须引用本次调查的进程、指标或日志证据。仅有静默事实或历史案例时应先补证。")
+            raise ModelError("恢复建议须引用本次调查的进程、指标或日志证据。")
     _validate_stall_timing(validated, observations, components)
-    return validated.model_dump(mode="json")
+    result = validated.model_dump(mode="json")
+    if result["recommended_action"]["action"] is None:
+        result["recommended_action"].pop("action")
+    return result
 
 
 def _with_trigger_evidence(store: Store, run_id: str, incident: dict) -> tuple[dict, str | None]:
@@ -212,6 +221,10 @@ def investigate(
         report_instruction += (
             "\n沿当前执行实例排查。控制台异常先看 inspect_execution 是否仍存活，再用 search_logs "
             "核对报错上下文；已记录退出时先用退出码和现场日志定位，不重复采样已结束的实例。"
+            "证据已经足够描述现象、影响和下一步时立即调用 submit_report；不要换关键词反复读同一份"
+            "日志，重复读取不算新观测。"
+            "日志错误不等于硬件、权限或代码根因已确认，不能据此排除其他原因或断言重启无效；"
+            "缺少区分证据时列为待查。"
         )
     if "ros_fact" in incident:
         report_instruction += "\n报告须引用触发调查的 Topic 观测。未观测到根因时如实列出缺少的现场信息。"
@@ -234,11 +247,23 @@ def investigate(
             observer = probe_observer(incident["app_id"], incident)
             gateway.observer = observer
         model_contract = contract
+        if contract.get("recovery_actions"):
+            model_contract = {
+                **contract,
+                "recovery_actions": {
+                    name: {"description": item["description"], "target": item["target"]}
+                    for name, item in contract["recovery_actions"].items()
+                },
+            }
+            report_instruction += (
+                "\n可根据现场证据选择已登记的 recovery_actions：推荐动作为 run_action，"
+                "action 填动作名称，target 填组件，引用相关现场证据。"
+            )
         if ros_event and prompt.version != "investigation/v1":
             # Input-rate requirements do not describe this output Topic observation.
             health = contract.get("health", {}).copy()
             health.pop("min_input_hz", None)
-            model_contract = {**contract, "health": health}
+            model_contract = {**model_contract, "health": health}
         skill = (
             load_incident_skill(incident)
             if enable_skills and prompt.version != "investigation/v1" else None
@@ -313,6 +338,7 @@ def investigate(
                 _validate_report, store=store, run_id=run_id, components=contract["components"],
                 visible_evidence=visible_evidence, required_evidence_id=evidence_id,
                 topic_recovery_passed=acceptance.get("state") == "PASSED",
+                recovery_actions={name: item["target"] for name, item in contract.get("recovery_actions", {}).items()},
             ),
             memory.current, {"agent_role": role, "investigation_mode": "single"}, metadata,
             final_tool=SUBMIT_REPORT, initial_evidence_ids=initial_evidence,

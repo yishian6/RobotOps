@@ -258,7 +258,7 @@ TOOL_SPECS = {
         LogArgs,
         "查受管组件日志。limit 控制保存到证据的条数。大型结果只返回最新一页作为预览。"
         "回看此前的记录时，按证据 ID 用 read_evidence 从 offset=0 分页。"
-        "确需查看后续日志时，用上次日志结果的 observed_at 作为 since。",
+        "按时间查询须参考返回结果的时间范围；Runner 控制台结果只覆盖事件发生前的片段。",
     ),
     "get_recent_config_changes": (
         ConfigArgs,
@@ -426,7 +426,7 @@ class ToolGateway:
             return {
                 **cached, "view": "previous_complete_log_scan",
                 "note": "此前完整日志已覆盖当时的数据。本次未重新读取。"
-                "通过 read_evidence 查看原文。确需后续日志时用该 observed_at 作为 since。",
+                "结果与上次相同，不要重复搜索。",
             }
         observed_at = utc_now()
         try:
@@ -508,13 +508,6 @@ class ToolGateway:
         # 不可用观测也要保留依据；但证据写入失败不能冒充工具成功，因此不在这里吞掉持久化错误。
         evidence_id = self.store.save_evidence(self.run_id, name, raw)
         reference = {"evidence_id": evidence_id, "raw_uri": f"evidence:{evidence_id}"}
-        if (
-            name == "search_logs" and raw["status"] == "ok"
-            and args.since is None and not args.keyword
-            and data.get("truncated") is False
-            and not data.get("malformed_lines") and not data.get("incomplete_tail")
-        ):
-            self._complete_log_scan = {"status": "ok", "observed_at": observed_at, **reference}
         result = {**raw, **reference}
         if name == "search_logs" and raw["status"] == "ok":
             log_key = log_rows_key(data)
@@ -522,7 +515,10 @@ class ToolGateway:
                 preview, page = _log_page(data, log_key)
                 payload = {**result, "data": preview, "view": "log_preview", "page": page}
                 entry = {"id": evidence_id, "tool": name, "raw": raw}
-                return _log_view(payload, entry, log_key, preview, page)
+                result = _log_view(payload, entry, log_key, preview, page)
+            if (args.since is None and not args.keyword and data.get("truncated") is False
+                    and not data.get("malformed_lines") and not data.get("incomplete_tail")):
+                self._complete_log_scan = result
         return result
 
     def _inspect_execution(self, sample_seconds: float) -> dict:

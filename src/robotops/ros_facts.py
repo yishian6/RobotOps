@@ -129,11 +129,15 @@ def investigate_fact(
 ) -> dict | None:
     prompt = load_investigation_prompt(config.prompt_version, config.prompts_dir)
     try:
-        return investigate(
+        result = investigate(
             store, None, incident_id, complete, config.model, prompt,
             config.context_strategy, automatic=True, max_model_calls=max_model_calls,
             context_window=config.context_window,
         )
+        from .agent.actions import execute_action
+
+        execute_action(store, result)
+        return result
     except ConflictError:
         # The queued event was already claimed or is no longer eligible.
         return None

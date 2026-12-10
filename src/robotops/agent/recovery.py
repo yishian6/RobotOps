@@ -8,7 +8,7 @@ from collections.abc import Callable
 
 from ..models import DiagnosticReport
 from ..observations import compact_model_observation, log_rows_key
-from ..tools import DIRECT_OBSERVATION_TOOLS, EvidenceView
+from ..tools import CONFIRMABLE_OBSERVATION_TOOLS, EvidenceView
 
 OPTIONAL_TOOLS = {"update_working_memory"}
 MAX_STALLED_ROUNDS = 3
@@ -112,7 +112,7 @@ class InvestigationRecovery:
         """
         status = result.get("status")
         if status == "ok":
-            if tool in DIRECT_OBSERVATION_TOOLS and result.get("evidence_id"):
+            if tool in CONFIRMABLE_OBSERVATION_TOOLS and result.get("evidence_id"):
                 self.evidence_ids.append(result["evidence_id"])
             # 纠正成功意味着这项工具已恢复，不把历史错误算到新问题上。
             self.failures.pop(tool, None)

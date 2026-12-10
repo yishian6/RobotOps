@@ -263,6 +263,13 @@ def run_application(
         raise ValueError("--verify-topic requires --restart-on-exit")
     if ros_facts_bin is not None and verify_topic is None:
         raise ValueError("--ros-facts-bin requires --verify-topic")
+    if restart_on_exit:
+        try:
+            registered = store.contract(app_id)
+        except KeyError:
+            registered = {}
+        if registered.get("recovery_actions"):
+            raise ValueError("Agent recovery actions cannot be combined with --restart-on-exit")
     patterns = normalize_error_patterns(error_patterns)
     topic_check = _topic_check(store, app_id, verify_topic, ros_facts_bin) if verify_topic is not None else None
     status, failure = _run_once(store, app_id, argv, error_patterns=patterns)

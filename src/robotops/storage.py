@@ -169,6 +169,11 @@ class Store:
                     fact TEXT NOT NULL, run_id TEXT UNIQUE REFERENCES runs,
                     PRIMARY KEY (source_id, sequence)
                 );
+                CREATE TABLE IF NOT EXISTS action_receipts (
+                    incident_id TEXT PRIMARY KEY REFERENCES incidents,
+                    run_id TEXT NOT NULL REFERENCES runs, action TEXT NOT NULL,
+                    state TEXT NOT NULL, detail TEXT NOT NULL, updated_at TEXT NOT NULL
+                );
             """)
             if not any(col["name"] == "topic_acceptance" for col in db.execute("PRAGMA table_info(launch_restarts)")):
                 db.execute("ALTER TABLE launch_restarts ADD COLUMN topic_acceptance TEXT")
@@ -700,6 +705,7 @@ class Store:
             "source": "captured_console", "runtime_id": record["execution_id"],
             "process_name": record["process_name"], "captured_at": observed_at,
             "lines": lines[-limit:], "truncated": within_range and bool(start or len(lines) > limit),
+            "note": "仅包含事件发生前的控制台片段，不能用于判断事件后的日志。",
         }
         if record["pattern"] is not None:
             result["pattern"] = record["pattern"]
@@ -721,6 +727,10 @@ class Store:
             row = db.execute("SELECT * FROM incidents WHERE id=?", (incident_id,)).fetchone()
             if row is None:
                 raise KeyError("Incident not found")
+            action_receipt = db.execute(
+                "SELECT run_id, action, state, detail, updated_at FROM action_receipts WHERE incident_id=?",
+                (incident_id,),
+            ).fetchone()
             exit_record = db.execute(
                 "SELECT config_version, occurrences, first_observation, latest_observation, "
                 "first_instance_id, latest_instance_id FROM service_exits WHERE incident_id=?",
@@ -759,6 +769,8 @@ class Store:
                 "LEFT JOIN runs r ON r.id=t.run_id WHERE t.incident_id=?", (incident_id,),
             ).fetchone()
         result = dict(row)
+        if action_receipt is not None:
+            result["action_receipt"] = dict(action_receipt)
         if exit_record is not None:
             extension = dict(exit_record)
             for field in ("first_observation", "latest_observation"):

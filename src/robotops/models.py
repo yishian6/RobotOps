@@ -53,6 +53,23 @@ class HealthContract(Model):
     max_output_silence_seconds: float = Field(default=1, gt=0)
 
 
+class RecoveryAction(Model):
+    """预先登记的固定动作与业务验收命令，按 argv 执行。"""
+    target: Identifier
+    description: str = Field(min_length=1, max_length=300)
+    command: list[Annotated[str, Field(min_length=1, max_length=4096)]] = Field(min_length=1, max_length=32)
+    verify: list[Annotated[str, Field(min_length=1, max_length=4096)]] = Field(min_length=1, max_length=32)
+    timeout_seconds: int = Field(default=30, ge=1, le=120)
+
+    @model_validator(mode="after")
+    def absolute_executables(self):
+        if not self.command[0].startswith("/") or not self.verify[0].startswith("/"):
+            raise ValueError("Recovery and verification executables must use absolute paths")
+        if any("\0" in arg for arg in self.command + self.verify):
+            raise ValueError("Arguments cannot contain NUL")
+        return self
+
+
 class ApplicationContract(Model):
     """
         应用显式声明自己的组件；平台不补充示例组件或限制为特定进程名称。
@@ -66,6 +83,7 @@ class ApplicationContract(Model):
     components: list[Identifier]
     dependencies: dict[Identifier, list[Identifier]] = Field(default_factory=dict)
     health: HealthContract = Field(default_factory=HealthContract)
+    recovery_actions: dict[Identifier, RecoveryAction] = Field(default_factory=dict, max_length=20)
 
     @model_validator(mode="after")
     def unique_components(self):
@@ -82,6 +100,8 @@ class ApplicationContract(Model):
             raise ValueError("Components must be nonempty and unique")
         # 先保证所有依赖均在契约内且每组不重复，后面的图遍历才有明确的节点范围。
         known = set(self.components)
+        if any(action.target not in known for action in self.recovery_actions.values()):
+            raise ValueError("Recovery actions must target a declared component")
         if not set(self.dependencies) <= known or any(
             not set(values) <= known or len(set(values)) != len(values)
             for values in self.dependencies.values()
@@ -210,11 +230,12 @@ class ActionSuggestion(Model):
         重启建议必须包含目标和证据；后端还要校验其目标属于当前应用契约。
     """
 
-    kind: Literal["none", "collect_more_evidence", "restart_application", "manual_review"]
+    kind: Literal["none", "collect_more_evidence", "restart_application", "run_action", "manual_review"]
     # target 使用契约组件标识，不能把模型给出的字符串解释成 shell 命令或任意 PID。
     target: Identifier | None = None
     reason: str = Field(min_length=1, max_length=2000)
     evidence_ids: list[str] = Field(default_factory=list)
+    action: Identifier | None = None
 
     @model_validator(mode="after")
     def require_target(self):
@@ -229,6 +250,8 @@ class ActionSuggestion(Model):
         """
         if self.kind == "restart_application" and (not self.target or not self.evidence_ids):
             raise ValueError("A restart suggestion requires target and evidence")
+        if self.kind == "run_action" and (not self.action or not self.target or not self.evidence_ids):
+            raise ValueError("A recovery action requires a name, target and evidence")
         return self
 
 
