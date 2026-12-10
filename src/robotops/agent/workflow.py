@@ -129,7 +129,8 @@ def _validate_report(
     try:
         validated = DiagnosticReport.model_validate_json(content)
     except ValidationError as exc:
-        raise ModelError("Model final report does not match the diagnostic schema") from exc
+        detail = "; ".join(error["msg"] for error in exc.errors())[:300]
+        raise ModelError(f"Model final report does not match the diagnostic schema: {detail}") from exc
     available = store.evidence_ids(run_id) if visible_evidence is None else visible_evidence
     references = validated.referenced_evidence()
     if not references <= available:
@@ -162,7 +163,7 @@ def _validate_report(
             raise ModelError("原事件的 Topic 已通过恢复验收，请复核回执并避免重复建议重启。")
         if not any(
             observations[eid]["tool"] in {
-                "inspect_process", "query_metrics", "search_logs", "inspect_execution", "inspect_devices",
+                "inspect_process", "query_metrics", "search_logs", "inspect_execution",
             }
             and observations[eid]["raw"].get("status") == "ok"
             and (observations[eid]["raw"].get("data") or {}).get("source") != "rosnode list"

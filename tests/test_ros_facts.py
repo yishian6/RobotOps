@@ -79,6 +79,8 @@ def test_ros_fact_is_dispatched_once_with_original_evidence(tmp_path, topic_fact
     assert "## ROS 1 Topic 静默排查" in prompt["messages"][0]["content"]
     assert prompt["skill"]["name"] == "ros1-topic-silence"
     assert len(prompt["skill"]["sha256"]) == 64
+    system = prompt["messages"][0]["content"]
+    assert "如提供 read_knowledge" in system and "retrieve_cases" not in system
     first = ContextSnapshots(store, run["id"]).get(1)
     assert {tool["function"]["name"] for tool in first["tools"]} == {
         "inspect_ros_topic", "inspect_process", "query_metrics",

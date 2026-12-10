@@ -71,7 +71,7 @@ class LogArgs(Model):
     since: AwareDatetime | None = None
 
 
-_LOG_PAGE_LIMIT = 20
+_LOG_PAGE_LIMIT = 50
 
 
 class EvidenceArgs(Model):
@@ -97,6 +97,36 @@ _LOG_METADATA = {
 
 def _evidence_size(value) -> int:
     return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
+
+
+def _device_users(paths: Collection[str], limit: int = 5) -> dict[str, list[dict]]:
+    """列出当前可读 /proc 中打开设备节点的进程；无权限进程不可见。"""
+    targets = {os.path.realpath(path): path for path in paths}
+    users = {path: [] for path in paths}
+    if not targets:
+        return users
+    try:
+        processes = [entry for entry in os.scandir("/proc") if entry.name.isdigit()]
+    except OSError:
+        return users
+    for process in processes:
+        try:
+            comm = (Path(process.path) / "comm").read_text().strip()[:64]
+            fds = os.scandir(Path(process.path) / "fd")
+        except OSError:
+            continue
+        seen = set()
+        with fds:
+            for fd in fds:
+                try:
+                    target = os.readlink(fd.path).removesuffix(" (deleted)")
+                except OSError:
+                    continue
+                path = targets.get(os.path.realpath(target))
+                if path is not None and path not in seen and len(users[path]) < limit:
+                    users[path].append({"pid": int(process.name), "comm": comm})
+                    seen.add(path)
+    return users
 
 
 class EvidenceView(dict):
@@ -239,7 +269,8 @@ class CaseArgs(Model):
 
 # 同一注册表同时生成模型工具定义并约束执行入口，避免“声明允许”和“实际可调”分离。
 TOOL_SPECS = {
-    "inspect_devices": (NoArgs, "检查应用契约登记的设备节点、类型与当前 Worker 用户的访问权限；无法证明设备可用或未被占用。"),
+    "inspect_devices": (NoArgs, "检查应用契约登记的设备节点、类型与当前 Worker 用户的访问权限，并尽量列出打开该节点的进程；"
+                        "无权限进程不可见，不能证明设备正常工作。"),
     "inspect_ros_topic": (NoArgs, "查询本次故障 Topic 在 ROS Master 上登记的发布者、订阅者和消息类型。"
                           "登记不证明节点仍存活或消息仍在到达。"),
     "inspect_execution": (
@@ -269,7 +300,7 @@ TOOL_SPECS = {
     ),
     "read_evidence": (
         EvidenceArgs,
-        "按证据 ID 回取本次调查的原始观测。日志默认每页 20 条，按需用 next_offset 续查。"
+        "按证据 ID 回取本次调查的原始观测。日志默认每页 50 条；next_offset 为空表示已到末尾。"
         "用 fields 缩小返回字段；省略的超长行位置列在 omitted_rows。"
         "原始指标 processing_age_ms 指当前在途耗时，"
         "processing_latency_ms 指上次已完成样本耗时。",
@@ -439,7 +470,11 @@ class ToolGateway:
                 devices = self.store.contract(self.incident["app_id"]).get("devices", {})
                 if not devices:
                     raise ObservationUnavailable("No device nodes registered for this application")
-                data = {"source": "device_nodes", "devices": {}}
+                users = _device_users(devices.values())
+                data = {
+                    "source": "device_nodes", "devices": {},
+                    "note": "占用列表只覆盖当前可读的 /proc；无权限进程不可见。",
+                }
                 for device_name, path in devices.items():
                     try:
                         info = os.stat(path)
@@ -454,6 +489,7 @@ class ToolGateway:
                         "mode": oct(stat.S_IMODE(info.st_mode)), "uid": info.st_uid, "gid": info.st_gid,
                         "worker_can_read": os.access(path, os.R_OK, effective_ids=True),
                         "worker_can_write": os.access(path, os.W_OK, effective_ids=True),
+                        "in_use_by": users.get(path, []),
                     }
             elif name == "inspect_process" and args.node:
                 if not isinstance(self.observer, RosProbeObserver):

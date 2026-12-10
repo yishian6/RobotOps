@@ -13,9 +13,17 @@ from fastapi.testclient import TestClient
 from robotops.agent.workflow import investigate
 from robotops.api import create_app
 from robotops.config import Config
+from robotops.observations import process_info
 from robotops.runner import MAX_SCAN_LINE_BYTES, ConsoleScanner, normalize_error_patterns
 from robotops.storage import Store
 from robotops.tools import ToolGateway
+
+
+def test_process_info_reports_threads_and_open_fds():
+    info = process_info(os.getpid())
+    assert info["alive"] is True
+    assert info["threads"] >= 1
+    assert isinstance(info["open_fds"], int)
 
 
 def test_inspect_execution_samples_the_running_command(tmp_path):

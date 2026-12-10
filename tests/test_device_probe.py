@@ -1,3 +1,5 @@
+import os
+
 import pytest
 from pydantic import ValidationError
 
@@ -17,9 +19,13 @@ def test_registered_device_probe_is_scoped_and_reports_missing(tmp_path):
     run_id = store.start_run(incident["id"], "fixture")
     gateway = ToolGateway(store, None, run_id)
     assert gateway.execute("inspect_devices", {"path": "/etc/passwd"})["status"] == "error"
-    result = gateway.execute("inspect_devices", {})
-    assert result["data"]["devices"]["known"]["character_device"] is True
+    with open("/dev/null", "rb"):
+        result = gateway.execute("inspect_devices", {})
+        known = result["data"]["devices"]["known"]
+        assert known["character_device"] is True
+        assert any(user["pid"] == os.getpid() for user in known["in_use_by"])
     assert result["data"]["devices"]["missing"]["exists"] is False
+    assert "不可见" in result["data"]["note"]
     assert store.read_evidence(run_id, result["evidence_id"])["tool"] == "inspect_devices"
     with pytest.raises(ValidationError):
         ApplicationContract(app_id="camera", components=["camera"], devices={"bad": "/dev/../etc/passwd"})

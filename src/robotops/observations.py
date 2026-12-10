@@ -9,7 +9,7 @@ from typing import Protocol
 
 # 上下文按显式组件名和实例 ID 标记旧证据。两者必须成对保留，不能只依赖外层字典键。
 _INSTANCE_FIELDS = {"component", "instance_id", "started_at", "heartbeat_at", "config_version"}
-_PROCESS_ID_FIELDS = {"pid", "alive", "state", "start_ticks"}
+_PROCESS_FIELDS = {"pid", "alive", "state", "start_ticks", "rss_bytes", "threads", "open_fds"}
 _METRIC_ALIASES = {
     "processing_age_ms": "in_flight_processing_age_ms",
     "processing_latency_ms": "last_completed_processing_latency_ms",
@@ -63,9 +63,9 @@ def compact_model_observation(tool: str, result: dict) -> dict:
         projected[name] = {**component, "telemetry": fields}
         process = component.get("process")
         if metrics and isinstance(process, dict):
-            # 指标保留进程身份，详细资源数据从 inspect_process 获取，避免同一轮重复发送。
+            # 指标保留进程身份和少量资源字段，详细数据仍按需从 inspect_process 获取。
             projected[name]["process"] = {
-                key: value for key, value in process.items() if key in _PROCESS_ID_FIELDS
+                key: value for key, value in process.items() if key in _PROCESS_FIELDS
             }
     if projected == components:
         return result
@@ -79,7 +79,7 @@ def window_diagnostic_fields(tool: str | None, data: dict) -> dict:
         sections = {
             "execution": {"id", "started_at", "finished_at", "returncode"},
             "exit_event": {"execution_id", "process_name", "exit_code"},
-            "process": _PROCESS_ID_FIELDS,
+            "process": _PROCESS_FIELDS,
             "activity": {"window_seconds", "cpu_seconds", "console_bytes"},
         }
         return {
@@ -98,7 +98,7 @@ def window_diagnostic_fields(tool: str | None, data: dict) -> dict:
     components = snapshot.get("components") if isinstance(snapshot, dict) else None
     if isinstance(components, dict):
         sections = (
-            ("process", _PROCESS_ID_FIELDS),
+            ("process", _PROCESS_FIELDS),
             ("telemetry", _METRIC_FIELDS if metrics else _INSTANCE_FIELDS),
         )
         selected = {}
@@ -185,7 +185,7 @@ class ObservationSource(Protocol):
 
 def process_info(pid: int):
     """
-        读取受管 PID 的 /proc 信息，返回存活状态、启动标识、内存和累计 CPU 时间。
+        读取受管 PID 的 /proc 信息，返回存活状态、启动标识、线程数、fd 数、内存和累计 CPU 时间。
 
         调用者仅传入本会话拥有的 PID。start_ticks 用来识别同一 PID 被其他进程复用；
         Z/X 状态视为已退出，CPU 时间是累计秒数而不是 CPU 使用率百分比。
@@ -195,20 +195,26 @@ def process_info(pid: int):
             pid (int): 本管理器持有的 Linux 子进程 PID；不能用任意外部 PID 作为处置目标。
 
         Returns:
-            dict: 存活时返回启动标识、RSS 字节数与累计 CPU 秒数；进程消失时含 alive=False。
+            dict: 存活时返回启动标识、RSS 字节数、线程/fd 数与累计 CPU 秒数；进程消失时含 alive=False。
     """
     try:
         # comm 字段在括号中，可能包含空格；先从最后一个右括号切分再按固定字段取值。
         stat = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-        # 切掉 pid/comm 后下标 0 对应内核字段 3：19 是启动 ticks，21 是 RSS 页数。
+        # 切掉 pid/comm 后下标 0 对应内核字段 3：17 是线程数，19 是启动 ticks，21 是 RSS 页数。
         # RSS 乘页大小变字节，用户态/内核态 CPU ticks 除时钟频率变累计秒数，而非使用率。
         rss = int(stat[21]) * os.sysconf("SC_PAGE_SIZE")
+        try:
+            open_fds = len(os.listdir(f"/proc/{pid}/fd"))
+        except OSError:
+            open_fds = None
         return {
             "pid": pid,
             "alive": stat[0] not in {"Z", "X"},
             "state": stat[0],
             "start_ticks": stat[19],
             "rss_bytes": rss,
+            "threads": int(stat[17]),
+            "open_fds": open_fds,
             "cpu_time_seconds": (int(stat[11]) + int(stat[12])) / os.sysconf("SC_CLK_TCK"),
         }
     except (FileNotFoundError, ProcessLookupError):

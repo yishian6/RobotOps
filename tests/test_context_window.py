@@ -346,6 +346,26 @@ def test_evidence_pages_count_new_rows_without_a_second_read(tmp_path):
         assert not recovery.record_progress("read_evidence", narrower)
 
 
+def test_small_log_scan_returns_all_rows_without_paging(tmp_path):
+    store = Store(tmp_path)
+    store.register(ApplicationContract(app_id="camera", components=["camera"]))
+    incident = store.create_incident(IncidentCreate(app_id="camera", symptom="输出停滞"))
+    run_id = store.start_run(incident["id"], "fixture")
+    rows = [
+        {"at": "2026-11-25T00:00:00Z", "component": "camera", "sample": index}
+        for index in range(30)
+    ]
+
+    class Logs:
+        app_id = "camera"
+
+        def search_logs(self, keyword, limit, since):
+            return {"rows": rows, "truncated": False}
+
+    result = ToolGateway(store, Logs(), run_id).execute("search_logs", {"limit": 60})
+    assert "page" not in result and len(result["data"]["rows"]) == 30
+
+
 def test_evidence_page_cache_reuses_only_an_unchanged_authorized_source(tmp_path, monkeypatch):
     class LocalCache:
         def __init__(self):
