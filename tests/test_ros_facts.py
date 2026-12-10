@@ -336,7 +336,7 @@ def test_fallback_report_cites_trigger_observation(
             "draft_case", "read_evidence", "submit_report",
         }
         if has_cases:
-            expected.add("retrieve_cases")
+            expected.add("read_knowledge")
         assert {tool["function"]["name"] for tool in tools} == expected
         return {"message": {"role": "assistant", "tool_calls": [{
             "id": f"memory-{call_count}", "type": "function",

@@ -954,7 +954,7 @@ class Store:
         evidence_id = f"ev-{uuid4().hex}"
         # 拒绝非有限值，避免把 NaN/Infinity 当成正常观测或写出难以跨实现重放的证据。
         body = json.dumps(raw, ensure_ascii=False, allow_nan=False).encode()
-        inline = write_file and tool in {"inspect_process", "query_metrics", "inspect_ros_topic", "inspect_execution", "pipeline_recovery"}
+        inline = write_file and tool in {"inspect_devices", "inspect_process", "query_metrics", "inspect_ros_topic", "inspect_execution", "pipeline_recovery"}
         if write_file and not inline:
             path = self.root / "evidence" / f"{evidence_id}.json"
             # 先保存正文，再发布可以回读的证据索引。

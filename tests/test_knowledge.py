@@ -99,3 +99,6 @@ def test_draft_case_is_hidden_until_confirmed(runtime):
     assert body["verified_at"] and body["valid_until"] and body["enabled"] is True
     hits = library.search(contract, "Topic 停发")
     assert [hit["id"] for hit in hits] == [case_id]
+    combined = gateway.execute("read_knowledge", {"query": "Topic", "limit": 3})
+    assert combined["data"]["pages"]
+    assert [hit["id"] for hit in combined["data"]["cases"]] == [case_id]

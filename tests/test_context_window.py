@@ -274,6 +274,29 @@ def test_window_retains_diagnostic_facts_and_prioritizes_explicit_evidence_reads
     assert "note" in reduced
 
 
+def test_window_retains_runner_exit_identity_and_activity():
+    evidence_id = "ev-" + "e" * 32
+    result = {"status": "ok", "evidence_id": evidence_id, "data": {
+        "source": "runner", "execution": {"id": "exec-old", "returncode": 17, "finished_at": "2026-12-10T00:00:00Z"},
+        "exit_event": {"execution_id": "exec-old", "process_name": "camera", "exit_code": 17},
+        "process": {"pid": 42, "alive": False}, "detail": "verbose " * 2000,
+    }}
+    history = [
+        {"role": "system", "content": "调查"}, {"role": "user", "content": "检查 camera"},
+        {"role": "assistant", "tool_calls": [{"id": "call", "type": "function",
+         "function": {"name": "inspect_execution", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "call", "content": canonical(result)},
+    ]
+    memory = {"version": 0, "protected_ids": [], "memory": WorkingMemory().model_dump()}
+    outgoing, manifest = assemble(history, memory)
+    fitted, audit = fit_context_window(history, outgoing, [], memory, manifest, ContextWindow(3000, 50000, 100))
+    assert audit["fits"] and audit["stage"] == "tool_references"
+    reduced = json.loads(fitted[-1]["content"])["data"]
+    assert reduced["execution"]["id"] == "exec-old"
+    assert reduced["exit_event"]["exit_code"] == 17
+    assert reduced["process"]["alive"] is False
+
+
 def test_evidence_pages_count_new_rows_without_a_second_read(tmp_path):
     store = Store(tmp_path)
     store.register(ApplicationContract(app_id="camera", components=["camera"]))

@@ -280,8 +280,8 @@ def run_application(
             store, app_id, argv, restart_of=incident_id, topic_check=topic_check,
             error_patterns=patterns,
         )
-        if not status and failure is not None:
-            status = failure[1]
+    if not status and failure is not None:
+        status = failure[1]
     return 128 - status if status < 0 else status
 
 

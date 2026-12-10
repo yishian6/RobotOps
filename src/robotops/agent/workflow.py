@@ -162,7 +162,7 @@ def _validate_report(
             raise ModelError("原事件的 Topic 已通过恢复验收，请复核回执并避免重复建议重启。")
         if not any(
             observations[eid]["tool"] in {
-                "inspect_process", "query_metrics", "search_logs", "inspect_execution",
+                "inspect_process", "query_metrics", "search_logs", "inspect_execution", "inspect_devices",
             }
             and observations[eid]["raw"].get("status") == "ok"
             and (observations[eid]["raw"].get("data") or {}).get("source") != "rosnode list"
@@ -303,17 +303,22 @@ def investigate(
                 omitted.add("update_working_memory")
         if not runner_event:
             omitted.add("inspect_execution")
+        if not contract.get("devices"):
+            omitted.add("inspect_devices")
         if not ros_event:
             omitted.add("inspect_ros_topic")
-        if automatic and not CaseLibrary(store).has_applicable_cases(contract):
+        has_cases = CaseLibrary(store).has_applicable_cases(contract)
+        if prompt.version != "investigation/v1" or (automatic and not has_cases):
             # 没有适用案例时，检索工具只会返回空，不必占一轮。
             omitted.add("retrieve_cases")
         if automatic and observer is None:
             # 既没有适配器、也没有 ROS 触发事实：没有任何可用的环境观测源。
             omitted.update(DIRECT_OBSERVATION_TOOLS)
+            if contract.get("devices"):
+                omitted.discard("inspect_devices")
             if runner_event:
                 omitted.difference_update({"search_logs", "inspect_execution"})
-        if not knowledge_skill:
+        if not knowledge_skill and not has_cases:
             omitted.add("read_knowledge")
         if isinstance(observer, RosProbeObserver):
             if not log_roots(observer.app_id):

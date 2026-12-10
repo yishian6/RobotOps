@@ -5,11 +5,14 @@ from importlib.resources import files
 
 
 def load_incident_skill(incident: dict) -> tuple[str, dict[str, str]] | None:
-    """Load a single reusable playbook for an actual ROS 1 silence observation."""
+    """Load a playbook matching the observed event."""
     fact = incident.get("ros_fact")
-    if not fact or fact.get("kind") not in {"topic_silent", "topic_startup_timeout"}:
+    if fact and fact.get("kind") in {"topic_silent", "topic_startup_timeout"}:
+        name = "ros1-topic-silence"
+    elif "execution_exit" in incident or "console_event" in incident:
+        name = "process-fault"
+    else:
         return None
-    name = "ros1-topic-silence"
     raw = files("robotops.resources").joinpath("skills", name, "SKILL.md").read_bytes()
     _, _, body = raw.decode("utf-8").split("---\n", 2)
     return body.strip(), {"name": name, "sha256": hashlib.sha256(raw).hexdigest()}

@@ -5,7 +5,7 @@ description: 调查开始前查询项目积累的历史经验页面，只当假�
 
 ## 先查积累的知识
 
-1. 拿到症状后，用 `read_knowledge` 查一次：query 用现象关键词，例如 `Topic 首条消息超时`、`calibration failed`。
+1. 拿到症状后，用 `read_knowledge` 查一次知识页和适用的历史案例：query 用现象关键词，例如 `Topic 首条消息超时`、`calibration failed`。
 2. 结果是历史经验，只能用来决定"下一步查什么"。**不能标成 supported，也不能当根因证据。**
 3. 报告里引用知识页时写明页面名和"最后核对"日期；例如"参考 topic-startup-timeout（2026-12-08）"。
 4. 查不到就记录"知识库无相关页"，不要换词反复查。

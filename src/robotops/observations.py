@@ -75,6 +75,17 @@ def compact_model_observation(tool: str, result: dict) -> dict:
 
 def window_diagnostic_fields(tool: str | None, data: dict) -> dict:
     """Keep the structured fields used to distinguish live-process and throughput failures."""
+    if tool == "inspect_execution":
+        sections = {
+            "execution": {"id", "started_at", "finished_at", "returncode"},
+            "exit_event": {"execution_id", "process_name", "exit_code"},
+            "process": _PROCESS_ID_FIELDS,
+            "activity": {"window_seconds", "cpu_seconds", "console_bytes"},
+        }
+        return {
+            name: {key: value for key, value in data[name].items() if key in fields}
+            for name, fields in sections.items() if isinstance(data.get(name), dict)
+        }
     if tool not in {"inspect_process", "query_metrics"}:
         return {}
     metrics = tool == "query_metrics"

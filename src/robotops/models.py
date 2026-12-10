@@ -83,6 +83,7 @@ class ApplicationContract(Model):
     components: list[Identifier]
     dependencies: dict[Identifier, list[Identifier]] = Field(default_factory=dict)
     health: HealthContract = Field(default_factory=HealthContract)
+    devices: dict[Identifier, str] = Field(default_factory=dict, max_length=20)
     recovery_actions: dict[Identifier, RecoveryAction] = Field(default_factory=dict, max_length=20)
 
     @model_validator(mode="after")
@@ -100,6 +101,9 @@ class ApplicationContract(Model):
             raise ValueError("Components must be nonempty and unique")
         # 先保证所有依赖均在契约内且每组不重复，后面的图遍历才有明确的节点范围。
         known = set(self.components)
+        if any(not path.startswith("/dev/") or ".." in path.split("/") or "\0" in path
+               for path in self.devices.values()):
+            raise ValueError("Device paths must be absolute paths under /dev")
         if any(action.target not in known for action in self.recovery_actions.values()):
             raise ValueError("Recovery actions must target a declared component")
         if not set(self.dependencies) <= known or any(

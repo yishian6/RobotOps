@@ -4,6 +4,8 @@
 
 import hashlib
 import json
+import os
+import stat
 from collections.abc import Collection
 from datetime import datetime
 from pathlib import Path
@@ -237,6 +239,7 @@ class CaseArgs(Model):
 
 # 同一注册表同时生成模型工具定义并约束执行入口，避免“声明允许”和“实际可调”分离。
 TOOL_SPECS = {
+    "inspect_devices": (NoArgs, "检查应用契约登记的设备节点、类型与当前 Worker 用户的访问权限；无法证明设备可用或未被占用。"),
     "inspect_ros_topic": (NoArgs, "查询本次故障 Topic 在 ROS Master 上登记的发布者、订阅者和消息类型。"
                           "登记不证明节点仍存活或消息仍在到达。"),
     "inspect_execution": (
@@ -279,7 +282,7 @@ TOOL_SPECS = {
     ),
     "read_knowledge": (
         KnowledgeArgs,
-        "检索项目知识页（历史故障判据与处置）。只用于产生假设，不能作为已确认原因的证据。",
+        "同时检索项目知识页和适用的历史案例。只用于产生假设，不能作为已确认原因的现场证据。",
     ),
     "update_working_memory": (
         WorkingMemory,
@@ -288,7 +291,7 @@ TOOL_SPECS = {
     ),
 }
 DIRECT_OBSERVATION_TOOLS = {
-    "inspect_execution", "inspect_process", "query_metrics", "search_logs", "get_recent_config_changes",
+    "inspect_devices", "inspect_execution", "inspect_process", "query_metrics", "search_logs", "get_recent_config_changes",
 }
 # 能"确认"假设的证据工具：必须是真正查了现场的探针。
 # 触发观测（ros1_topic_observation）、退出记录、历史案例和应用契约只能说明现象或方向。
@@ -432,6 +435,26 @@ class ToolGateway:
         try:
             if name == "get_application_contract":
                 data = self.store.contract(self.incident["app_id"])
+            elif name == "inspect_devices":
+                devices = self.store.contract(self.incident["app_id"]).get("devices", {})
+                if not devices:
+                    raise ObservationUnavailable("No device nodes registered for this application")
+                data = {"source": "device_nodes", "devices": {}}
+                for device_name, path in devices.items():
+                    try:
+                        info = os.stat(path)
+                    except FileNotFoundError:
+                        data["devices"][device_name] = {"path": path, "exists": False}
+                        continue
+                    except PermissionError:
+                        data["devices"][device_name] = {"path": path, "exists": None, "error": "permission_denied"}
+                        continue
+                    data["devices"][device_name] = {
+                        "path": path, "exists": True, "character_device": stat.S_ISCHR(info.st_mode),
+                        "mode": oct(stat.S_IMODE(info.st_mode)), "uid": info.st_uid, "gid": info.st_gid,
+                        "worker_can_read": os.access(path, os.R_OK, effective_ids=True),
+                        "worker_can_write": os.access(path, os.W_OK, effective_ids=True),
+                    }
             elif name == "inspect_process" and args.node:
                 if not isinstance(self.observer, RosProbeObserver):
                     raise ObservationUnavailable("Node inspection requires the ROS probe observer")
@@ -473,6 +496,10 @@ class ToolGateway:
                 }
             elif name == "read_knowledge":
                 data = search_knowledge(args.query, args.limit)
+                contract = self.store.contract(self.incident["app_id"])
+                data["cases"] = CaseLibrary(self.store).search(contract, args.query, limit=args.limit)
+                if data["cases"] and not data["pages"]:
+                    data["note"] = "知识页无匹配；已返回适用历史案例，不能代替当前现场证据。"
             elif name == "retrieve_cases":
                 try:
                     contract = self.store.contract(self.incident["app_id"])
