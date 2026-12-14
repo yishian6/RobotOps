@@ -75,6 +75,18 @@ def compact_model_observation(tool: str, result: dict) -> dict:
 
 def window_diagnostic_fields(tool: str | None, data: dict) -> dict:
     """Keep the structured fields used to distinguish live-process and throughput failures."""
+    if tool == "inspect_devices" and isinstance(data.get("devices"), dict):
+        fields = {"path", "exists", "error", "character_device", "mode", "uid", "gid",
+                  "worker_can_read", "worker_can_write"}
+        devices = {}
+        for name, device in data["devices"].items():
+            if isinstance(device, dict):
+                selected = {key: value for key, value in device.items() if key in fields}
+                if isinstance(device.get("in_use_by"), list):
+                    selected["reported_user_count"] = len(device["in_use_by"])
+                    selected["users_omitted"] = True
+                devices[name] = selected
+        return {"devices": devices}
     if tool == "inspect_execution":
         sections = {
             "execution": {"id", "started_at", "finished_at", "returncode"},

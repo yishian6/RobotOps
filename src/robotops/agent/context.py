@@ -145,7 +145,7 @@ def _latest_instances(messages: list[dict]) -> tuple[str | None, dict[str, set[s
 
 def _select_archive_view(
     entry: dict, data: dict, strategy: Strategy,
-    protected: set[str], remembered: set[str], seen: set[str],
+    protected: set[str], remembered: set[str], completed: set[str], seen: set[str],
 ) -> None:
     """按纠错、证据保护、摘录及去重的优先级填充归档条目。"""
     tool = entry["tool"]
@@ -163,6 +163,8 @@ def _select_archive_view(
         entry.update(view="duplicate_reference", raw_uri=data["raw_uri"])
     elif evidence_id in protected:
         entry.update(view="protected_raw", result=data)
+    elif strategy == "evidence" and evidence_id and evidence_id in completed:
+        entry.update(view="completed_step_reference", raw_uri=f"evidence:{evidence_id}")
     elif strategy == "rolling":
         text = canonical(data)
         entry.update(view="rolling_excerpt", excerpt=text[:1200], truncated=len(text) > 1200)
@@ -197,9 +199,11 @@ def _archive_history(
             active.update(hypothesis["contradict_ids"])
     protected_left = _PROTECTED_BODY_BYTES
     remembered = set()
+    visible_memory = _memory_view(memory)["memory"]
+    completed = {eid for step in visible_memory.get("completed_steps", []) for eid in step["evidence_ids"]}
     if memory["memory"]["phase"] != "triage":
         remembered = {
-            eid for fact in _memory_view(memory)["memory"]["facts"] for eid in fact["evidence_ids"]
+            eid for fact in visible_memory["facts"] for eid in fact["evidence_ids"]
         }
 
     archive, evidence = [], []
@@ -256,7 +260,7 @@ def _archive_history(
                 entry.update(_window_reference(tool, data, evidence_id))
         else:
             archive_strategy = "evidence" if strategy == "window" else strategy
-            _select_archive_view(entry, data, archive_strategy, protected, remembered, seen)
+            _select_archive_view(entry, data, archive_strategy, protected, remembered, completed, seen)
         archive.append(entry)
         # 审计清单记录处理理由，正文仍可通过证据 ID 复核。
         evidence.append({
@@ -385,7 +389,8 @@ def _memory_view(snapshot: dict) -> dict:
     if len(canonical(snapshot).encode()) <= _MEMORY_VIEW_BYTES:
         return snapshot
     memory = snapshot["memory"]
-    groups = ("focus_components", "hypotheses", "facts", "pending_questions", "critical_ids")
+    groups = ("focus_components", "hypotheses", "facts", "completed_steps", "pending_questions", "critical_ids")
+    memory = {**memory, "completed_steps": memory.get("completed_steps", [])}
     selected = {**memory, **{key: [] for key in groups}}
     projected = {
         "version": snapshot["version"], "memory": selected, "protected_ids": [],
@@ -401,6 +406,7 @@ def _memory_view(snapshot: dict) -> dict:
     for key, items in (
         ("focus_components", memory["focus_components"]), ("hypotheses", active),
         ("critical_ids", memory["critical_ids"]), ("facts", memory["facts"]),
+        ("completed_steps", memory["completed_steps"]),
         ("pending_questions", memory["pending_questions"]), ("hypotheses", refuted),
         ("protected_ids", snapshot["protected_ids"]),
     ):

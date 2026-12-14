@@ -10,6 +10,7 @@ import time
 
 import pytest
 
+from robotops.agent.graph import DEFAULT_MAX_MODEL_CALLS
 from robotops.config import Config
 from robotops.models import ApplicationContract
 from robotops.ros_facts import watch_facts
@@ -124,7 +125,8 @@ while not rospy.is_shutdown():
                     return complete(messages, tools)
 
             monkeypatch.setattr("robotops.ros_facts.DeepSeekClient", FixtureModel)
-        assert watch_facts(config, "camera", tmp_path / "worker.sock", once=True, max_model_calls=6) == 0
+        assert watch_facts(config, "camera", tmp_path / "worker.sock", once=True,
+                           max_model_calls=DEFAULT_MAX_MODEL_CALLS) == 0
         run = store.run(store.incident(incident_id)["automatic_run_id"])
         assert run["state"] == "COMPLETED", run
         prompt, = (event for event in store.trace(run["id"]) if event["type"] == "prompt")

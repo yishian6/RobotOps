@@ -25,6 +25,13 @@ class Fact(Model):
     evidence_ids: list[EvidenceID] = Field(min_length=1)
 
 
+class CompletedStep(Model):
+    """模型认为已经完成的调查步骤；结论仍需以原始证据复核。"""
+
+    summary: str = Field(min_length=1, max_length=500)
+    evidence_ids: list[EvidenceID] = Field(min_length=1, max_length=10)
+
+
 class MemoryHypothesis(Model):
     """
         分别记录支持和反对同一假设的证据，防止摘要只保留单方面结论。
@@ -77,6 +84,7 @@ class WorkingMemory(Model):
     # 焦点帮助计算依赖范围；空列表保留全应用视野，不等于忽略所有组件。
     focus_components: list[Identifier] = Field(default_factory=list)
     facts: list[Fact] = Field(default_factory=list)
+    completed_steps: list[CompletedStep] = Field(default_factory=list, max_length=20)
     hypotheses: list[MemoryHypothesis] = Field(default_factory=list)
     # 模型显式标记的关键证据与假设两侧引用共同保护；普通事实引用只参与记忆覆盖判断。
     critical_ids: list[EvidenceID] = Field(default_factory=list)
@@ -94,6 +102,7 @@ class WorkingMemory(Model):
         """
         return set(self.critical_ids).union(
             *(set(f.evidence_ids) for f in self.facts),
+            *(set(s.evidence_ids) for s in self.completed_steps),
             *(set(h.support_ids + h.contradict_ids) for h in self.hypotheses),
         )
 

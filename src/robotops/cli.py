@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 from time import sleep
 
+from .agent.graph import DEFAULT_MAX_MODEL_CALLS
 from .agent.prompt_loader import load_investigation_prompt
 from .config import Config
 
@@ -42,7 +43,7 @@ def main():
     facts.add_argument("--socket", type=Path, help="Path to the local Unix datagram socket")
     facts.add_argument("--facts-db", type=Path, help="Read-only startup replay source")
     facts.add_argument("--once", action="store_true", help="Investigate one pending or new fact and exit")
-    facts.add_argument("--max-model-calls", type=int, default=6, help="Maximum calls per automatic run")
+    facts.add_argument("--max-model-calls", type=int, default=DEFAULT_MAX_MODEL_CALLS, help="Maximum calls per automatic run")
     facts.add_argument("--no-skills", action="store_true", help="Load no incident playbook (A/B experiments)")
     confirm = commands.add_parser(
         "confirm-case", help="Confirm a draft case so it becomes retrievable",

@@ -221,9 +221,9 @@ def investigate(
     if runner_event:
         report_instruction += (
             "\n沿当前执行实例排查。控制台异常先看 inspect_execution 是否仍存活，再用 search_logs "
-            "核对报错上下文；已记录退出时先用退出码和现场日志定位，不重复采样已结束的实例。"
+            "核对报错上下文；已记录退出时核对退出码，先无关键词读取故障前后的日志，避免漏掉相邻行。"
             "证据已经足够描述现象、影响和下一步时立即调用 submit_report；不要换关键词反复读同一份"
-            "日志，重复读取不算新观测。"
+            "日志。仅在结果被截断或缺字段时回读日志，翻页使用 next_offset。"
             "日志错误不等于硬件、权限或代码根因已确认，不能据此排除其他原因或断言重启无效；"
             "缺少区分证据时列为待查。"
         )
@@ -300,8 +300,6 @@ def investigate(
         omitted = set()
         if prompt.version != "investigation/v1":
             omitted.add("get_application_contract")
-            if max_model_calls <= DEFAULT_MAX_MODEL_CALLS:
-                omitted.add("update_working_memory")
         if not runner_event:
             omitted.add("inspect_execution")
         if not contract.get("devices"):

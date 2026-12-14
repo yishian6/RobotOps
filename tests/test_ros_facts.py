@@ -85,7 +85,7 @@ def test_ros_fact_is_dispatched_once_with_original_evidence(tmp_path, topic_fact
     assert {tool["function"]["name"] for tool in first["tools"]} == {
         "inspect_ros_topic", "inspect_process", "query_metrics",
         "get_recent_config_changes",
-        "read_knowledge", "draft_case", "read_evidence", "submit_report",
+        "read_knowledge", "draft_case", "read_evidence", "update_working_memory", "submit_report",
     }
     assert "## 先查积累的知识" in first["messages"][0]["content"]
     health = json.loads(first["messages"][1]["content"])["contract"]["health"]
@@ -335,14 +335,14 @@ def test_fallback_report_cites_trigger_observation(
         expected = {
             "inspect_ros_topic", "inspect_process", "query_metrics",
             "get_recent_config_changes",
-            "draft_case", "read_evidence", "submit_report",
+            "draft_case", "read_evidence", "update_working_memory", "submit_report",
         }
         if has_cases:
             expected.add("read_knowledge")
         assert {tool["function"]["name"] for tool in tools} == expected
         return {"message": {"role": "assistant", "tool_calls": [{
             "id": f"memory-{call_count}", "type": "function",
-            "function": {"name": "update_working_memory", "arguments": "{}"},
+            "function": {"name": "update_working_memory", "arguments": '{"phase":"invalid"}'},
         }]}}
 
     incident_id = store.ingest_ros_fact("camera", topic_fact)

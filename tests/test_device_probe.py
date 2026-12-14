@@ -6,7 +6,7 @@ from pydantic import ValidationError
 from robotops.agent.skills import load_incident_skill
 from robotops.models import ApplicationContract, IncidentCreate
 from robotops.storage import Store
-from robotops.tools import ToolGateway
+from robotops.tools import ToolGateway, _device_users
 
 
 def test_registered_device_probe_is_scoped_and_reports_missing(tmp_path):
@@ -23,7 +23,8 @@ def test_registered_device_probe_is_scoped_and_reports_missing(tmp_path):
         result = gateway.execute("inspect_devices", {})
         known = result["data"]["devices"]["known"]
         assert known["character_device"] is True
-        assert any(user["pid"] == os.getpid() for user in known["in_use_by"])
+        assert len(known["in_use_by"]) <= 5
+        assert any(user["pid"] == os.getpid() for user in _device_users(["/dev/null"], limit=100000)["/dev/null"])
     assert result["data"]["devices"]["missing"]["exists"] is False
     assert "不可见" in result["data"]["note"]
     assert store.read_evidence(run_id, result["evidence_id"])["tool"] == "inspect_devices"

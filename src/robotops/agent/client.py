@@ -224,7 +224,7 @@ class DeepSeekClient:
                         and tools[0]["function"]["name"] == "submit_report"
                     ):
                         # 收尾轮只有报告工具：从协议层强制选择它，避免模型继续调别的工具。
-                        bound = model.bind_tools(tools, tool_choice="required")
+                        bound = model.bind_tools(tools, tool_choice="submit_report")
                     else:
                         bound = model.bind_tools(tools) if tools else model
                     # 字典消息转换器会立即解析 arguments，遇到上轮坏 JSON 就拒绝整个请求。

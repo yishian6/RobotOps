@@ -187,7 +187,8 @@ def test_last_request_reserves_the_report(runtime, submits_report):
         requests.append(tools)
         if len(requests) == 1:
             names = {tool["function"]["name"] for tool in tools}
-            assert not names & {"get_application_contract", "update_working_memory"}
+            assert "get_application_contract" not in names
+            assert "update_working_memory" in names
             return assistant_call("get_application_contract", {})
         evidence = json.loads(messages[-1]["content"])["evidence_id"]
         assert "只调用 submit_report" in messages[-1]["content"]
@@ -219,6 +220,12 @@ def test_investigation_stops_after_three_empty_log_checks(runtime):
 
     def complete(_messages, tools):
         names = {tool["function"]["name"] for tool in tools}
+        if offered:
+            last = json.loads(_messages[-1]["content"])
+            if names == {"submit_report"}:
+                assert "closing_instruction" in last and "progress_hint" not in last
+            else:
+                assert "progress_hint" in last
         offered.append(names)
         if names == {"submit_report"}:
             return assistant_call("search_logs", {}, "ignored-final")
@@ -230,7 +237,7 @@ def test_investigation_stops_after_three_empty_log_checks(runtime):
     manifest = ContextSnapshots(store, run["id"]).get(4)["manifest"]
     assert manifest["report_only"] == "no_progress" and manifest["stalled_tool_batches"] == 3
     assert manifest["model_budget"] == {
-        "limit": 6, "claimed": 4, "remaining": 2, "reserved_for_parent_report": 0,
+        "limit": 8, "claimed": 4, "remaining": 4, "reserved_for_parent_report": 0,
     }
 
 
@@ -587,3 +594,15 @@ def test_api_missing_key_does_not_create_a_running_investigation(tmp_path):
         assert client.post(f"/incidents/{incident['id']}/investigate").status_code == 404
         assert client.get(f"/incidents/{incident['id']}").json()["state"] == "OPEN"
         assert client.get("/runs/missing/trace").status_code == 404
+
+
+def test_default_model_budget_allows_eight_requests():
+    from robotops.agent.graph import DEFAULT_MAX_MODEL_CALLS, ModelCallBudget
+
+    assert DEFAULT_MAX_MODEL_CALLS == 8
+    budget = ModelCallBudget(DEFAULT_MAX_MODEL_CALLS)
+    for index in range(8):
+        accepted, state = budget.claim(reserve=0)
+        assert accepted and state["remaining"] == 7 - index
+    accepted, state = budget.claim(reserve=0)
+    assert not accepted and state["claimed"] == 8

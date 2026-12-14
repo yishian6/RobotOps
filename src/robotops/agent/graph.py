@@ -19,7 +19,7 @@ from .client import AssistantMessage, ContextLengthError, DeepSeekClient, ModelE
 from .context import ContextSnapshots, Strategy, assemble, fit_context_window
 from .recovery import MAX_STALLED_ROUNDS, OPTIONAL_TOOLS, InvestigationRecovery
 
-DEFAULT_MAX_MODEL_CALLS = 6
+DEFAULT_MAX_MODEL_CALLS = 8
 
 
 class ModelCallBudget:
@@ -157,15 +157,22 @@ class InvestigationGraph:
             tool, = (tool for tool in tools if tool["function"]["name"] == final_tool)
             return [tool]
 
-        def closing_view(base):
-            reminder = f"本轮只调用 {final_tool} 提交报告；证据不足时说明待查项。"
+        def decision_view(base):
+            if closing:
+                reminder = f"本轮只调用 {final_tool} 提交报告，禁止更新记忆或继续查询；证据不足时说明待查项。"
+            else:
+                reminder = (
+                    "上轮未增加现场证据。先判断已登记的恢复动作是否适用，能决定下一步就直接提交报告。"
+                    "仅为补齐影响决策的缺失信息继续取证，不重复读取已见记录。"
+                )
             if base[-1]["role"] == "tool":
                 try:
                     content = json.loads(base[-1]["content"])
                 except (TypeError, ValueError):
                     content = None
                 if isinstance(content, dict):
-                    content["closing_instruction"] = reminder
+                    content.pop("progress_hint", None)
+                    content["closing_instruction" if closing else "progress_hint"] = reminder
                     return [*base[:-1], {**base[-1], "content": json.dumps(content, ensure_ascii=False)}]
             return [{**base[0], "content": base[0]["content"] + "\n" + reminder}, *base[1:]]
 
@@ -194,8 +201,8 @@ class InvestigationGraph:
                 base, manifest = assemble(history, memory, self.context_strategy)
                 assembled = manifest.copy()
                 available = request_tools(closing)
-                if closing is not None and retry_limit is None:
-                    base = closing_view(base)
+                if retry_limit is None and (closing or (recovery.stalled_rounds and not is_branch)):
+                    base = decision_view(base)
                 outgoing, window_audit = fit_context_window(
                     history, base, available, memory, manifest, self.context_window,
                     retry_limit=retry_limit,
@@ -205,7 +212,7 @@ class InvestigationGraph:
                     closing = "context_window"
                     available = request_tools(closing)
                     manifest = assembled
-                    base = closing_view(base)
+                    base = decision_view(base)
                     outgoing, window_audit = fit_context_window(
                         history, base, available, memory, manifest, self.context_window,
                     )

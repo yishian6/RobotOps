@@ -156,6 +156,10 @@ def test_memory_scope_and_monotonic_counter_evidence(investigation):
     with pytest.raises(ValueError, match="outside"):
         memory.update(WorkingMemory(critical_ids=["ev-" + "f" * 32]))
     with pytest.raises(ValueError, match="outside"):
+        memory.update(WorkingMemory(completed_steps=[{
+            "summary": "检查完成", "evidence_ids": ["ev-" + "f" * 32],
+        }]))
+    with pytest.raises(ValueError, match="outside"):
         memory.update(WorkingMemory(focus_components=["other"]))
     assert memory.current() == cleared
     # 并发写入不能回退版本或覆盖另一请求新增的保护引用。

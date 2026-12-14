@@ -1,6 +1,6 @@
 {
   "name": "investigation",
   "version": "v2",
-  "sha256": "b690d7fad535da9f98de9a15face24fc9561a7a5461562d646188787198d1b0c",
-  "change_note": "统一知识检索入口，并按是否提供工具说明 read_knowledge 与工作记忆，避免提示不可用工具。"
+  "sha256": "6fd458026e5e0b6e6cafba1223f80763a5901e6d2a541455222a98e7a4f0c745",
+  "change_note": "支持记录已完成调查步骤，区分回看历史证据与重新观测。"
 }
