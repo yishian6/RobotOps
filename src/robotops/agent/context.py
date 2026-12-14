@@ -557,11 +557,31 @@ def _reference_tool_results(batch: list[dict], *, read_pages: bool) -> list[dict
 
 def fit_context_window(
     history: list[dict], outgoing: list[dict], tools: list[dict], memory: dict, manifest: dict,
-    window: ContextWindow, *, retry_limit: int | None = None,
+    window: ContextWindow, *, retry_limit: int | None = None, instruction: dict[str, str] | None = None,
+    prefix_tokens: int | None = None,
 ) -> tuple[list[dict], dict]:
     """Apply P4, P3 and P2 in order, preserving the task and active tool schemas."""
+    # 首轮实报已经包含系统、任务、工具定义与请求固定开销。只计新增消息的边际成本。
+    calibrated = (
+        prefix_tokens is not None and window.estimator == "deepseek_flash_calibrated"
+        and outgoing[:2] == history[:2]
+    )
+    empty = estimate_input_tokens([], [], window.estimator) if calibrated else 0
+
     def estimate(messages):
-        return estimate_input_tokens(messages, tools, window.estimator)
+        candidate = directed(messages)
+        if calibrated and candidate[:2] == history[:2]:
+            return prefix_tokens + estimate_input_tokens(candidate[2:], [], window.estimator) - empty
+        return estimate_input_tokens(candidate, tools, window.estimator)
+
+    def directed(messages):
+        if not instruction:
+            return messages
+        last = messages[-1]
+        if last["role"] == "tool":
+            payload = json.loads(last["content"])
+            return [*messages[:-1], {**last, "content": canonical({**payload, **instruction})}]
+        return [*messages, {"role": "user", "content": next(iter(instruction.values()))}]
 
     before = after = estimate(outgoing)
     limit = window.input_limit_tokens
@@ -621,12 +641,14 @@ def fit_context_window(
                     "refetch_references", with_archive(_reference_tool_results(recent, read_pages=True)),
                     evidence,
                 )
-        if stages:
-            manifest.update(
-                selected_view="window_compacted", request_bytes=len(canonical(outgoing).encode()),
-            )
+    outgoing = directed(outgoing)
+    if stages:
+        manifest["selected_view"] = "window_compacted"
+    if stages or instruction:
+        manifest["request_bytes"] = len(canonical(outgoing).encode())
     return outgoing, {
         "estimator": window.estimator,
+        **({"measured_prefix_tokens": prefix_tokens} if calibrated else {}),
         "compact_after_tokens": window.compact_after_tokens, "total_tokens": window.total_tokens,
         "model_output_allowance_tokens": window.output_tokens,
         "input_limit_tokens": window.input_limit_tokens,

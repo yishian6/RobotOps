@@ -850,6 +850,8 @@ def test_restart_suggestion_requires_observation_and_unverified_recovery(investi
             _validate_report(json.dumps(report), **options)
     else:
         assert _validate_report(json.dumps(report), **options)["recommended_action"] == report["recommended_action"]
+        with pytest.raises(ModelError, match="run_action"):
+            _validate_report(json.dumps(report), recovery_actions={"restart": "planner"}, **options)
 
 
 def test_offline_comparison_reports_failures_and_negative_savings():
@@ -892,3 +894,71 @@ def test_dependency_cycles_and_context_config_boundaries():
         ApplicationContract(app_id="app", components=["one"], dependencies={"one": ["other"]})
     with pytest.raises(ValueError):
         Config(context_strategy="unknown")
+
+
+def test_memory_tool_only_replaces_explicit_fields(investigation):
+    store, _, incident = investigation
+    run_id = store.start_run(incident["id"], "fixture")
+    gateway = ToolGateway(store, None, run_id)
+    update = "update_working_memory"
+    eid = store.save_evidence(run_id, "inspect_process", {"status": "ok"})
+    steps = [{"summary": "进程已退出", "evidence_ids": [eid]}]
+    gateway.execute(update, {"completed_steps": steps, "pending_questions": ["设备是否存在"]})
+    changed = gateway.execute(update, {"phase": "verification"})
+    memory = MemoryStore(store, run_id)
+    assert memory.current()["memory"]["completed_steps"] == steps
+    assert gateway.execute(update, {"phase": "verification"}) == changed
+    assert gateway.execute(update, {"pending_questions": []})["version"] == 3
+    assert memory.current()["memory"]["pending_questions"] == []
+    assert memory.current()["memory"]["phase"] == "verification"
+    assert gateway.execute(update, {"phase": "reporting"}, visible_evidence=set())["status"] == "error"
+    assert memory.current()["version"] == 3
+
+
+def test_cached_console_respects_filters_and_does_not_reread(investigation, monkeypatch):
+    store, contract, _ = investigation
+    store.start_execution(contract.app_id, "exec-log")
+    body = "error 1\nok\nERROR 2\n"
+    path = store.root / "executions"
+    path.mkdir(exist_ok=True)
+    (path / "exec-log.log").write_text(body)
+    incident = store.record_execution_exit("exec-log", "camera", 17, len(body))
+    run_id = store.start_run(incident, "fixture")
+    gateway = ToolGateway(store, None, run_id)
+    scan = gateway.execute("search_logs", {})
+    monkeypatch.setattr(store, "execution_logs", lambda *args: pytest.fail("重复读文件"))
+    match = gateway.execute("search_logs", {"keyword": "error", "limit": 1})
+    assert match["data"]["lines"] == ["ERROR 2"] and match["data"]["truncated"]
+    assert gateway.execute("search_logs", {"keyword": "missing"})["data"]["lines"] == []
+    assert gateway.execute("search_logs", {"since": scan["observed_at"]})["data"]["lines"] == []
+    assert store.evidence_ids(run_id) == {scan["evidence_id"]}
+    assert store.read_evidence(run_id, scan["evidence_id"])["raw"]["data"]["lines"] == body.splitlines()
+
+
+@pytest.mark.parametrize("tool,data,valid", [
+    ("search_logs", {"lines": ["   "]}, False),
+    ("search_logs", {"rows": []}, False),
+    ("search_logs", {"rows": [{"component": "other", "message": "error"}]}, False),
+    ("search_logs", {"lines": ["startup failed"]}, True),
+    ("inspect_execution", {"process": {"alive": None}}, False),
+    ("inspect_execution", {"process": {"alive": False}}, True),
+    ("inspect_process", {"components": {"other": {"process": {"alive": False}}}}, False),
+    ("query_metrics", {"average_rate_hz": None}, False),
+    ("query_metrics", {"average_rate_hz": 0}, True),
+    ("query_metrics", {"rates": {"other": {"processed_hz": 0}}}, False),
+])
+def test_action_requires_measured_target_evidence(investigation, tool, data, valid):
+    store, _, incident = investigation
+    run_id = store.start_run(incident["id"], "fixture")
+    eid = store.save_evidence(run_id, tool, {"status": "ok", "data": data})
+    report = {**manual_report(), "recommended_action": {
+        "kind": "run_action", "action": "restart", "target": "planner",
+        "reason": "测试", "evidence_ids": [eid],
+    }}
+    options = dict(store=store, run_id=run_id, components=["planner"], visible_evidence=None,
+                   required_evidence_id=None, recovery_actions={"restart": "planner"})
+    if valid:
+        _validate_report(json.dumps(report), **options)
+    else:
+        with pytest.raises(ModelError, match="须引用本次调查"):
+            _validate_report(json.dumps(report), **options)

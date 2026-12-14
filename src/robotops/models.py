@@ -53,20 +53,29 @@ class HealthContract(Model):
     max_output_silence_seconds: float = Field(default=1, gt=0)
 
 
+ActionCommand = Annotated[
+    list[Annotated[str, Field(min_length=1, max_length=4096)]], Field(min_length=1, max_length=32),
+]
+
+
 class RecoveryAction(Model):
     """预先登记的固定动作与业务验收命令，按 argv 执行。"""
     target: Identifier
     description: str = Field(min_length=1, max_length=300)
-    command: list[Annotated[str, Field(min_length=1, max_length=4096)]] = Field(min_length=1, max_length=32)
-    verify: list[Annotated[str, Field(min_length=1, max_length=4096)]] = Field(min_length=1, max_length=32)
+    precheck: ActionCommand | None = None
+    command: ActionCommand
+    verify: ActionCommand
     timeout_seconds: int = Field(default=30, ge=1, le=120)
 
     @model_validator(mode="after")
     def absolute_executables(self):
-        if not self.command[0].startswith("/") or not self.verify[0].startswith("/"):
-            raise ValueError("Recovery and verification executables must use absolute paths")
-        if any("\0" in arg for arg in self.command + self.verify):
-            raise ValueError("Arguments cannot contain NUL")
+        for argv in (self.precheck, self.command, self.verify):
+            if argv is None:
+                continue
+            if not argv[0].startswith("/"):
+                raise ValueError("Recovery commands must use absolute paths")
+            if any("\0" in arg for arg in argv):
+                raise ValueError("Arguments cannot contain NUL")
         return self
 
 

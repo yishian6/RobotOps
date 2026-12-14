@@ -27,7 +27,7 @@ from .observations import (
 )
 from .probes import RosProbeObserver, run_command
 from .retrieval import CaseCreate, CaseLibrary
-from .storage import Store
+from .storage import Store, filter_console_lines
 
 
 class NoArgs(Model):
@@ -317,7 +317,7 @@ TOOL_SPECS = {
     ),
     "update_working_memory": (
         WorkingMemory,
-        "仅在后续还需多轮取证时保存事实、假设和待查问题；支持和反对引用均保护原文。"
+        "只提交变更字段，省略保留，列表整项替换，空列表清空。支持和反对引用持续受保护。"
         "已经可以交报告时直接提交。成功回执只包含记忆版本和受保护引用。",
     ),
 }
@@ -379,6 +379,16 @@ def invalid_arguments(message: str, error: ValidationError) -> dict:
             path.append(item["ctx"]["field"])
         issues.append({"path": path, "code": kind, "message": details})
     return {"status": "error", "error": message, "validation_errors": issues}
+
+
+def contract_for_model(contract: dict) -> dict:
+    """初始任务和契约回读使用相同的动作视图，不暴露本地命令及其参数。"""
+    if not contract.get("recovery_actions"):
+        return contract
+    return {**contract, "recovery_actions": {
+        name: {"description": item["description"], "target": item["target"]}
+        for name, item in contract["recovery_actions"].items()
+    }}
 
 
 class ToolGateway:
@@ -444,7 +454,7 @@ class ToolGateway:
         if name == "update_working_memory":
             try:
                 memory = MemoryStore(self.store, self.run_id)
-                saved = memory.update(args, visible_evidence=visible_evidence)
+                saved = memory.update(args, visible_evidence=visible_evidence, partial=True)
                 return {
                     "status": "ok", "version": saved["version"],
                     "protected_ids": saved["protected_ids"],
@@ -452,20 +462,30 @@ class ToolGateway:
             except ValueError as exc:
                 return {"status": "error", "error": str(exc)}
         cached = self._complete_log_scan
-        if (
-            name == "search_logs" and cached is not None
-            and (visible_evidence is None or cached["evidence_id"] in visible_evidence)
-            and (args.since is None or args.since < datetime.fromisoformat(cached["observed_at"]))
+        if name == "search_logs" and cached and (
+            visible_evidence is None or cached["evidence_id"] in visible_evidence
         ):
-            return {
-                **cached, "view": "previous_complete_log_scan",
-                "note": "此前完整日志已覆盖当时的数据。本次未重新读取。"
-                "结果与上次相同，不要重复搜索。",
-            }
+            data = cached["data"]
+            if data.get("source") == "captured_console":
+                # 事件窗口固定。分页预览不能作为完整数据过滤，否则会漏掉未展示的行。
+                if "page" not in cached:
+                    lines = data["lines"]
+                    if args.since and args.since > datetime.fromisoformat(data["captured_at"]):
+                        lines = []
+                    return {
+                        **cached, "view": "previous_complete_log_scan",
+                        "data": {**data, **filter_console_lines(lines, args.keyword, args.limit)},
+                        "note": "已在固定事件日志中筛选。证据 ID 指向原始完整记录。",
+                    }
+            elif args.since is None or args.since < datetime.fromisoformat(cached["observed_at"]):
+                return {
+                    **cached, "view": "previous_complete_log_scan",
+                    "note": "复用此前完整日志，未重新查询或筛选。查增量请将 since 设为 observed_at。",
+                }
         observed_at = utc_now()
         try:
             if name == "get_application_contract":
-                data = self.store.contract(self.incident["app_id"])
+                data = contract_for_model(self.store.contract(self.incident["app_id"]))
             elif name == "inspect_devices":
                 devices = self.store.contract(self.incident["app_id"]).get("devices", {})
                 if not devices:

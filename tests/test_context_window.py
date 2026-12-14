@@ -289,8 +289,13 @@ def test_window_retains_runner_exit_identity_and_activity():
     ]
     memory = {"version": 0, "protected_ids": [], "memory": WorkingMemory().model_dump()}
     outgoing, manifest = assemble(history, memory)
-    fitted, audit = fit_context_window(history, outgoing, [], memory, manifest, ContextWindow(3000, 50000, 100))
+    fitted, audit = fit_context_window(
+        history, outgoing, [], memory, manifest, ContextWindow(3000, 50000, 100),
+        instruction={"closing_instruction": "只调用 submit_report"},
+    )
     assert audit["fits"] and audit["stage"] == "tool_references"
+    assert json.loads(fitted[-1]["content"])["closing_instruction"] == "只调用 submit_report"
+    assert "closing_instruction" not in history[-1]["content"]
     reduced = json.loads(fitted[-1]["content"])["data"]
     assert reduced["execution"]["id"] == "exec-old"
     assert reduced["exit_event"]["exit_code"] == 17
@@ -550,7 +555,8 @@ def test_provider_context_rejection_retries_once_with_a_smaller_report_request(t
         first, last = usage["requests"]
         assert last["after_estimated_tokens"] < first["after_estimated_tokens"]
         assert last["actual_prompt_tokens"] == 300 and last["prompt_cache_hit_tokens"] == 100
-        assert requests[1]["messages"] == requests[0]["messages"]
+        assert requests[1]["messages"][:-1] == requests[0]["messages"]
+        assert "只调用 submit_report" in requests[1]["messages"][-1]["content"]
         assert [item["function"]["name"] for item in requests[1]["tools"]] == ["submit_report"]
         assert requests[1]["tool_choice"] == {"type": "function", "function": {"name": "submit_report"}}
 
@@ -626,3 +632,61 @@ def test_completed_steps_fold_general_observations_without_merging_times():
     snapshot["protected_ids"] = [before]
     outgoing, _ = assemble(history, snapshot)
     assert json.loads(outgoing[2]["content"])["archive"][0]["view"] == "protected_raw"
+
+
+def test_measured_prefix_only_applies_to_matching_history():
+    from robotops.agent.context import estimate_input_tokens
+
+    prefix = [{"role": "system", "content": "机器人调查" * 400}, {"role": "user", "content": "检查"}]
+    batch = [{"role": "assistant", "content": "现场信息" * 50}]
+    window = ContextWindow(1500, 50000, 100, "deepseek_flash_calibrated")
+    memory = {"version": 0, "protected_ids": [], "memory": WorkingMemory().model_dump()}
+    history = prefix + batch
+    for changed in (False, True):
+        outgoing = list(history)
+        if changed:
+            outgoing[1] = {"role": "user", "content": "任务已经变化"}
+        _, audit = fit_context_window(
+            history, outgoing, [], memory, {"strategy": "full"}, window, prefix_tokens=900,
+        )
+        if changed:
+            assert audit["before_estimated_tokens"] == estimate_input_tokens(outgoing, [], window.estimator)
+        else:
+            assert audit["before_estimated_tokens"] == 1116
+            assert audit["stage"] == "unchanged"
+
+
+def test_console_reference_retains_failure_without_bulk_output():
+    from robotops.agent.context import _window_reference
+
+    failure = "camera initialization failed"
+    lines = ["starting"] * 300 + [failure, "error: " + "x" * 8000, "exit code 17"]
+    data = {"source": "captured_console", "lines": lines, "runtime_id": "exec-1"}
+    view = _window_reference("search_logs", {"data": data}, "ev-test")["data"]
+    assert failure in view["diagnostic_lines"]
+    assert "exit code 17" in view["diagnostic_lines"]
+    assert len(canonical(view).encode()) < 1024
+    assert "lines" not in view
+
+
+@pytest.mark.parametrize("budget, measured", [(2, None), (3, 4607)])
+def test_run_reuses_initial_usage_only_with_same_tools(tmp_path, budget, measured):
+    store = Store(tmp_path)
+    store.register(ApplicationContract(app_id="camera", components=["camera"]))
+    incident = store.create_incident(IncidentCreate(app_id="camera", symptom="camera 退出"))
+
+    def complete(messages, tools):
+        if len(messages) == 2:
+            return {"usage": {"prompt_tokens": 4607}, "message": {
+                "role": "assistant", "tool_calls": [{"id": "inspect", "type": "function",
+                    "function": {"name": "read_knowledge", "arguments": '{"query":"camera"}'}}],
+            }}
+        return {"message": submit()}
+
+    run = investigate(
+        store, None, incident["id"], complete, "deepseek-flash", max_model_calls=budget,
+        context_window=ContextWindow(131072, 1048576, 8192, "deepseek_flash_calibrated"),
+    )
+    assert run["state"] == "COMPLETED"
+    second = ContextSnapshots(store, run["id"]).get(2)["manifest"]["context_window"]
+    assert second.get("measured_prefix_tokens") == measured

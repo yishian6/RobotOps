@@ -3,6 +3,7 @@
 """
 
 import os
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Protocol
@@ -73,8 +74,24 @@ def compact_model_observation(tool: str, result: dict) -> dict:
     return {**result, "data": {**data, "current": view} if metrics else view, "view": "selected_fields"}
 
 
+_CONSOLE_FAILURE = re.compile(
+    r"error|fail|fatal|exception|denied|not found|no such|exit code|has died|失败|错误|异常",
+    re.IGNORECASE,
+)
+
+
 def window_diagnostic_fields(tool: str | None, data: dict) -> dict:
     """Keep the structured fields used to distinguish live-process and throughput failures."""
+    if tool == "search_logs" and data.get("source") == "captured_console":
+        # 仅保留原文短行，避免截断否定条件；长行仍可按证据 ID 回取。
+        selected = []
+        for line in reversed(data.get("lines") or []):
+            if (isinstance(line, str) and len(line.encode()) <= 256
+                    and line not in selected and _CONSOLE_FAILURE.search(line)):
+                selected.append(line)
+                if len(selected) == 3:
+                    break
+        return {"diagnostic_lines": selected[::-1]} if selected else {}
     if tool == "inspect_devices" and isinstance(data.get("devices"), dict):
         fields = {"path", "exists", "error", "character_device", "mode", "uid", "gid",
                   "worker_can_read", "worker_can_write"}

@@ -9,7 +9,7 @@ from pydantic import ValidationError
 from ..config import ContextWindow
 from ..knowledge import has_knowledge_pages
 from ..models import DiagnosticReport
-from ..observations import ObservationSource
+from ..observations import ObservationSource, log_rows_key
 from ..probes import RosProbeObserver, log_roots, probe_observer
 from ..retrieval import CaseLibrary
 from ..storage import Store
@@ -17,6 +17,7 @@ from ..tools import (
     CONFIRMABLE_OBSERVATION_TOOLS,
     DIRECT_OBSERVATION_TOOLS,
     ToolGateway,
+    contract_for_model,
     tool_definitions,
 )
 from .client import ModelError
@@ -115,6 +116,46 @@ def _validate_stall_timing(
             )
 
 
+def _usable_observation(entry: dict, target: str | None = None) -> bool:
+    """判断探针是否获得实际读数。明确标注组件的结果不能跨目标使用。"""
+    tool, raw = entry["tool"], entry["raw"]
+    data = raw.get("data")
+    if raw.get("status") != "ok" or not isinstance(data, dict) or not data:
+        return False
+    if target and data.get("component") not in (None, target):
+        return False
+    if tool == "search_logs":
+        for row in data.get(log_rows_key(data), ()):
+            if isinstance(row, dict):
+                if target and row.get("component") not in (None, target):
+                    continue
+                row = row.get("message") or row.get("line") or row.get("text") or row.get("event")
+            if isinstance(row, str) and row.strip():
+                return True
+        return False
+    if data.get("available") is False:
+        return False
+    if tool == "query_metrics" and "average_rate_hz" in data:
+        return type(data["average_rate_hz"]) in (int, float)
+    if target is None and tool != "inspect_execution":
+        return tool in CONFIRMABLE_OBSERVATION_TOOLS
+    if tool in {"inspect_execution", "inspect_process"}:
+        if data.get("source") == "rosnode info":
+            return data.get("node", "").strip("/") == target and type(data.get("pid")) is int
+        components = data.get("components")
+        component = components.get(target) if isinstance(components, dict) else data
+        process = component.get("process") if isinstance(component, dict) else None
+        return isinstance(process, dict) and isinstance(process.get("alive"), bool)
+    if tool == "query_metrics":
+        by_component = data.get("rates")
+        rates = by_component.get(target) if isinstance(by_component, dict) else None
+        values = rates.values() if isinstance(rates, dict) else (rates,)
+        return any(type(value) in (int, float) for value in (
+            data.get("output_hz"), *values,
+        ))
+    return False
+
+
 def _validate_report(
     content: str, *,
     store: Store,
@@ -145,15 +186,15 @@ def _validate_report(
             continue
         # 静默、退出这类触发观测只能证明"现象存在"，不能证明"原因成立"。
         if not any(
-            item["tool"] in CONFIRMABLE_OBSERVATION_TOOLS
-            and item["raw"].get("status") == "ok"
-            for item in (observations[eid] for eid in hypothesis.evidence_ids)
+            _usable_observation(observations[eid]) for eid in hypothesis.evidence_ids
         ):
             raise ModelError(
-                "A confirmed hypothesis requires a live probe observation, "
-                "not a silence or exit record"
+                "A confirmed hypothesis requires a live probe observation. "
+                "空日志、未知读数和触发事件不足以确认根因，请补充观测或将假设标为 unverified。"
             )
     action = validated.recommended_action
+    if action.kind == "restart_application" and recovery_actions:
+        raise ModelError("已有登记动作，请用 run_action 指定契约中的动作名称和目标。")
     if action.kind == "run_action" and (recovery_actions or {}).get(action.action) != action.target:
         raise ModelError("恢复动作或目标未登记在当前应用契约中。")
     if action.target and action.target not in components:
@@ -161,15 +202,8 @@ def _validate_report(
     if action.kind in {"restart_application", "run_action"}:
         if topic_recovery_passed:
             raise ModelError("原事件的 Topic 已通过恢复验收，请复核回执并避免重复建议重启。")
-        if not any(
-            observations[eid]["tool"] in {
-                "inspect_process", "query_metrics", "search_logs", "inspect_execution",
-            }
-            and observations[eid]["raw"].get("status") == "ok"
-            and (observations[eid]["raw"].get("data") or {}).get("source") != "rosnode list"
-            for eid in action.evidence_ids
-        ):
-            raise ModelError("恢复建议须引用本次调查的进程、指标或日志证据。")
+        if not any(_usable_observation(observations[eid], action.target) for eid in action.evidence_ids):
+            raise ModelError("恢复建议须引用本次调查中与目标相关的进程状态、实测指标或非空日志。")
     _validate_stall_timing(validated, observations, components)
     result = validated.model_dump(mode="json")
     if result["recommended_action"]["action"] is None:
@@ -247,15 +281,8 @@ def investigate(
             # ROS 标准命令就是一套通用观测源：不需要按应用写适配器。
             observer = probe_observer(incident["app_id"], incident)
             gateway.observer = observer
-        model_contract = contract
+        model_contract = contract_for_model(contract)
         if contract.get("recovery_actions"):
-            model_contract = {
-                **contract,
-                "recovery_actions": {
-                    name: {"description": item["description"], "target": item["target"]}
-                    for name, item in contract["recovery_actions"].items()
-                },
-            }
             report_instruction += (
                 "\n可根据现场证据选择已登记的 recovery_actions：推荐动作为 run_action，"
                 "action 填动作名称，target 填组件，引用相关现场证据。"
@@ -278,8 +305,12 @@ def investigate(
         )
         if knowledge_skill:
             report_instruction += "\n\n" + knowledge_skill[0]
+        # 认领前读取的排队状态已过期，不能作为现场观测交给模型。
+        task_incident = {k: v for k, v in incident.items() if k not in {
+            "automatic_task_state", "automatic_run_id", "state",
+        }}
         messages, metadata = investigation_messages(
-            incident, model_contract, prompt, report_tool_instruction=report_instruction,
+            task_incident, model_contract, prompt, report_tool_instruction=report_instruction,
         )
         if skill:
             metadata["skill"] = skill[1]

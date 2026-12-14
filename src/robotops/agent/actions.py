@@ -27,6 +27,14 @@ def _command(argv: list[str], timeout: int) -> int:
         raise
 
 
+def _superseded(db, execution: str) -> bool:
+    return db.execute(
+        "SELECT 1 FROM executions newer JOIN executions original ON original.id=? "
+        "WHERE newer.app_id=original.app_id AND newer.rowid>original.rowid LIMIT 1",
+        (execution,),
+    ).fetchone() is not None
+
+
 def execute_action(store: Store, run: dict) -> None:
     """仅自动执行本次已完成调查选择的登记动作，每个事件最多一次。"""
     report = run.get("report") or {}
@@ -56,24 +64,65 @@ def execute_action(store: Store, run: dict) -> None:
         if not inserted.rowcount:
             return
         event = incident.get("console_event") or incident.get("execution_exit")
-        if event and db.execute(
-            "SELECT 1 FROM executions newer JOIN executions original ON original.id=? "
-            "WHERE newer.app_id=original.app_id AND newer.rowid>original.rowid LIMIT 1",
-            (event["execution_id"],),
-        ).fetchone():
+        previous = None
+        blocked = None
+        if event:
+            execution = event["execution_id"]
+            if _superseded(db, execution):
+                blocked = "应用已有更新的执行实例"
+            # 同一次执行可先报控制台异常再退出。认领事务内检查，事务外执行探针。
+            previous = db.execute(
+                """SELECT a.state, a.updated_at FROM action_receipts a
+                   JOIN runs r ON r.id=a.run_id
+                   WHERE a.incident_id!=? AND a.action=? AND a.state IN ('RUNNING','PASSED','FAILED','INTERRUPTED')
+                     AND json_extract(r.report,'$.recommended_action.target')=?
+                     AND a.incident_id IN (
+                         SELECT incident_id FROM console_events WHERE execution_id=?
+                         UNION ALL SELECT incident_id FROM execution_exits WHERE execution_id=?
+                     )
+                   ORDER BY a.state='RUNNING' DESC, a.updated_at DESC LIMIT 1""",
+                (incident["id"], action["action"], spec.target, execution, execution),
+            ).fetchone()
+            if previous and previous["state"] == "RUNNING":
+                blocked = "同一实例的恢复动作仍在执行"
+        if blocked:
             db.execute(
                 "UPDATE action_receipts SET state='BLOCKED', detail=?, updated_at=? WHERE incident_id=?",
-                ("应用已有更新的执行实例", utc_now(), incident["id"]),
+                (blocked, utc_now(), incident["id"]),
             )
             db.execute("UPDATE incidents SET state='NEEDS_HUMAN' WHERE id=? AND state='PROPOSED'", (incident["id"],))
             return
+    stage = "业务复核"
     try:
-        status = _command(spec.command, spec.timeout_seconds)
-        verified = status == 0 and _command(spec.verify, spec.timeout_seconds) == 0
-        state = "PASSED" if verified else "FAILED"
-        detail = "业务验收通过" if verified else "动作或验收命令返回非零状态"
+        verified = previous and _command(spec.verify, spec.timeout_seconds) == 0
+        related = previous and incident["created_at"] <= previous["updated_at"]
+        if not verified and not related and spec.precheck:
+            stage = "恢复预检"
+            status = _command(spec.precheck, spec.timeout_seconds)
+            if status:
+                blocked = f"恢复预检退出码 {status}，未执行动作"
+        # 探针可能耗时数秒，不能把旧故障的命令应用到这期间启动的新实例。
+        if event and (previous or spec.precheck):
+            with store.connection() as db:
+                if _superseded(db, execution):
+                    blocked = "检查期间应用已有更新的执行实例"
+        if blocked:
+            state, detail = "BLOCKED", blocked
+        elif verified:
+            state, detail = "PASSED", "同一实例已恢复，业务复核通过，未重复执行"
+        elif related:
+            state, detail = "FAILED", "关联事件复核失败，未重复执行"
+        else:
+            for stage, argv in (("恢复动作", spec.command), ("业务验收", spec.verify)):
+                status = _command(argv, spec.timeout_seconds)
+                if status:
+                    state, detail = "FAILED", f"{stage}退出码 {status}"
+                    break
+            else:
+                state, detail = "PASSED", "业务验收通过"
     except (OSError, subprocess.TimeoutExpired) as exc:
-        state, detail = "FAILED", f"执行或验收失败：{type(exc).__name__}"
+        state = "BLOCKED" if stage == "恢复预检" else "FAILED"
+        detail = f"{stage}失败：{type(exc).__name__}"
     with store.connection() as db:
         db.execute(
             "UPDATE action_receipts SET state=?, detail=?, updated_at=? WHERE incident_id=? AND state='RUNNING'",
