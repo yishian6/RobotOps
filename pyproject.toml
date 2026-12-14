@@ -40,6 +40,7 @@ package-dir = {"robotops" = "src/robotops", "robotops.resources" = "config", "ro
     "prompts/investigation/*/manifest.json",
     "prompts/supervision/v1/roles.json",
     "skills/*/SKILL.md",
+    "knowledge/*.md",
 ]
 "robotops_examples.pipeline" = ["contract.json", "cases.json"]
 

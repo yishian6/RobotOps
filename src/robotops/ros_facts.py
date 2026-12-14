@@ -81,8 +81,14 @@ def replay_facts(store: Store, app_id: str, path: Path, *, limit: int = REPLAY_B
             "ATTACH DATABASE ? AS platform",
             ((store.root / "runtime.db").as_uri() + "?mode=ro",),
         )
+        # Earlier collectors could also store a retired observation in this table.
+        legacy_rate = db.execute(
+            "SELECT 1 FROM pragma_table_info('topic_silences') WHERE name='rate'",
+        ).fetchone()
+        silence_only = "f.rate IS NULL AND " if legacy_rate else ""
         missing = db.execute(
-            "SELECT f.* FROM topic_silences f WHERE NOT EXISTS ("
+            "SELECT f.sequence, f.observed_at_ms, f.last_message_at_ms, f.silent_ms, f.threshold_ms "
+            f"FROM topic_silences f WHERE {silence_only}NOT EXISTS ("
             "SELECT 1 FROM platform.ros_fact_tasks t WHERE t.source_id=? AND t.sequence=f.sequence"
             ") ORDER BY f.sequence LIMIT ?",
             (source.source_id, limit),
@@ -120,14 +126,19 @@ def bind_fact_socket(listener: socket.socket, path: Path) -> None:
 
 def investigate_fact(
     store: Store, config: Config, incident_id: str, complete, max_model_calls: int,
+    *, enable_skills: bool = True,
 ) -> dict | None:
     prompt = load_investigation_prompt(config.prompt_version, config.prompts_dir)
     try:
-        return investigate(
+        result = investigate(
             store, None, incident_id, complete, config.model, prompt,
             config.context_strategy, automatic=True, max_model_calls=max_model_calls,
-            context_window=config.context_window,
+            context_window=config.context_window, enable_skills=enable_skills,
         )
+        from .agent.actions import execute_action
+
+        execute_action(store, result)
+        return result
     except ConflictError:
         # The queued event was already claimed or is no longer eligible.
         return None
@@ -135,7 +146,7 @@ def investigate_fact(
 
 def watch_facts(
     config: Config, app_id: str, socket_path: Path | None, *, once: bool, max_model_calls: int,
-    facts_db: Path | None = None,
+    facts_db: Path | None = None, enable_skills: bool = True,
 ) -> int:
     """Receive live observations while a single background worker handles investigations."""
     store = Store(config.data_dir, redis_cache_url=config.redis_cache_url)
@@ -152,7 +163,10 @@ def watch_facts(
 
     def run_and_print(incident_id):
         try:
-            result = investigate_fact(store, config, incident_id, complete, max_model_calls)
+            result = investigate_fact(
+                store, config, incident_id, complete, max_model_calls,
+                enable_skills=enable_skills,
+            )
         except (OSError, ValueError) as exc:
             print(f"ROS 1 investigation unavailable: {exc}", file=sys.stderr)
             return False

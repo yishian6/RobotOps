@@ -7,7 +7,7 @@
 
 import json
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 from pydantic import AwareDatetime, Field, model_validator
@@ -180,6 +180,31 @@ class CaseLibrary:
                 f"SELECT 1 FROM cases c WHERE {_CASE_APPLICABILITY} LIMIT 1",
                 _applicability_parameters(contract),
             ).fetchone() is not None
+
+    def verify(self, case_id: str, *, valid_days: int = 90):
+        """
+            人工确认一条草稿案例：写入验证时间并启用检索。
+
+            Args:
+                case_id: 案例编号。
+                valid_days: 有效期天数；到期后不再被检索命中。
+
+            Returns:
+                dict: 更新后的案例正文。
+            """
+        if not 1 <= valid_days <= 3650:
+            raise ValueError("Case validity must be between 1 and 3650 days")
+        with self.store.connection() as db:
+            row = db.execute("SELECT body FROM cases WHERE id=?", (case_id,)).fetchone()
+            if row is None:
+                raise KeyError("Case not found")
+            body = json.loads(row["body"])
+            now = datetime.now(timezone.utc)
+            body["verified_at"] = now.isoformat()
+            body["valid_until"] = (now + timedelta(days=valid_days)).isoformat()
+            body["enabled"] = True
+            db.execute("UPDATE cases SET body=? WHERE id=?", (json.dumps(body, ensure_ascii=False), case_id))
+        return body
 
     def search(self, contract: dict, query: str, components: list[str] | None = None, limit=5):
         """

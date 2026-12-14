@@ -20,6 +20,7 @@ from uuid import uuid4
 from pydantic import TypeAdapter
 
 from .models import HealthContract, RosTopic
+from .observations import process_info
 from .storage import Store
 
 LAUNCH_STABILITY_SECONDS = 5
@@ -262,6 +263,13 @@ def run_application(
         raise ValueError("--verify-topic requires --restart-on-exit")
     if ros_facts_bin is not None and verify_topic is None:
         raise ValueError("--ros-facts-bin requires --verify-topic")
+    if restart_on_exit:
+        try:
+            registered = store.contract(app_id)
+        except KeyError:
+            registered = {}
+        if registered.get("recovery_actions"):
+            raise ValueError("Agent recovery actions cannot be combined with --restart-on-exit")
     patterns = normalize_error_patterns(error_patterns)
     topic_check = _topic_check(store, app_id, verify_topic, ros_facts_bin) if verify_topic is not None else None
     status, failure = _run_once(store, app_id, argv, error_patterns=patterns)
@@ -272,8 +280,8 @@ def run_application(
             store, app_id, argv, restart_of=incident_id, topic_check=topic_check,
             error_patterns=patterns,
         )
-        if not status and failure is not None:
-            status = failure[1]
+    if not status and failure is not None:
+        status = failure[1]
     return 128 - status if status < 0 else status
 
 
@@ -385,6 +393,15 @@ def _run_once(
             stop(pending_signal, None)
         try:
             stream = resources.enter_context(process.stdout)
+            try:
+                ticks = process_info(process.pid).get("start_ticks")
+                boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+            except OSError:
+                ticks = None
+            if ticks is not None:
+                store.bind_execution_process(execution_id, {
+                    "pid": process.pid, "start_ticks": ticks, "boot_id": boot_id,
+                })
             os.set_blocking(stream.fileno(), False)
             selector.register(stream, selectors.EVENT_READ)
             while True:

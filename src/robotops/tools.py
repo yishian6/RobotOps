@@ -4,28 +4,51 @@
 
 import hashlib
 import json
-import subprocess
+import os
+import stat
 from collections.abc import Collection
 from datetime import datetime
+from pathlib import Path
+from time import monotonic, sleep
 from typing import Annotated
 
 from pydantic import AwareDatetime, Field, TypeAdapter, ValidationError
 
 from .agent.memory import EvidenceID, MemoryStore, WorkingMemory
 from .evidence_cache import evidence_file_stamp
+from .knowledge import search_knowledge
 from .models import ApplicationContract, Identifier, Model, RosTopic, utc_now
 from .observations import (
     ObservationSource,
     ObservationUnavailable,
     log_rows_key,
+    process_info,
     window_diagnostic_fields,
 )
-from .retrieval import CaseLibrary
+from .probes import RosProbeObserver, run_command
+from .retrieval import CaseCreate, CaseLibrary
 from .storage import Store
 
 
 class NoArgs(Model):
     """无参工具仍拒绝额外字段，防止调用者注入自选路径、应用或 PID。"""
+
+
+_ROS_NAME = r"^/[A-Za-z0-9_/]*$"
+
+
+class ProcessArgs(Model):
+    """可选节点名；给了就查该节点的存活与连接，不给只列登记节点。"""
+
+    node: str | None = Field(default=None, pattern=_ROS_NAME, max_length=200)
+
+
+class ConfigArgs(Model):
+    """可选参数名；给了就读取对应值，不给只列参数名。"""
+
+    names: list[Annotated[str, Field(pattern=_ROS_NAME, max_length=200)]] = Field(
+        default_factory=list, max_length=5,
+    )
 
 
 class MetricArgs(Model):
@@ -48,7 +71,7 @@ class LogArgs(Model):
     since: AwareDatetime | None = None
 
 
-_LOG_PAGE_LIMIT = 20
+_LOG_PAGE_LIMIT = 50
 
 
 class EvidenceArgs(Model):
@@ -74,6 +97,36 @@ _LOG_METADATA = {
 
 def _evidence_size(value) -> int:
     return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
+
+
+def _device_users(paths: Collection[str], limit: int = 5) -> dict[str, list[dict]]:
+    """列出当前可读 /proc 中打开设备节点的进程；无权限进程不可见。"""
+    targets = {os.path.realpath(path): path for path in paths}
+    users = {path: [] for path in paths}
+    if not targets:
+        return users
+    try:
+        processes = [entry for entry in os.scandir("/proc") if entry.name.isdigit()]
+    except OSError:
+        return users
+    for process in processes:
+        try:
+            comm = (Path(process.path) / "comm").read_text().strip()[:64]
+            fds = os.scandir(Path(process.path) / "fd")
+        except OSError:
+            continue
+        seen = set()
+        with fds:
+            for fd in fds:
+                try:
+                    target = os.readlink(fd.path).removesuffix(" (deleted)")
+                except OSError:
+                    continue
+                path = targets.get(os.path.realpath(target))
+                if path is not None and path not in seen and len(users[path]) < limit:
+                    users[path].append({"pid": int(process.name), "comm": comm})
+                    seen.add(path)
+    return users
 
 
 class EvidenceView(dict):
@@ -186,6 +239,23 @@ def _log_page(
     }
 
 
+class KnowledgeArgs(Model):
+    """知识页检索：关键词和返回页数，不接受路径或文件名。"""
+
+    query: str = Field(min_length=1, max_length=200)
+    limit: int = Field(default=3, ge=1, le=10)
+
+
+class DraftCaseArgs(Model):
+    """把一次已确认的排查结论写成草稿案例；只存知识，不改变现场。"""
+
+    title: str = Field(min_length=1, max_length=300)
+    symptoms: str = Field(min_length=1, max_length=4000)
+    root_cause: str = Field(min_length=1, max_length=4000)
+    resolution: str = Field(min_length=1, max_length=4000)
+    components: list[Identifier] = Field(default_factory=list, max_length=20)
+
+
 class CaseArgs(Model):
     """
         检索条件只能收窄本次应用范围；版本由服务端契约确定。
@@ -199,10 +269,20 @@ class CaseArgs(Model):
 
 # 同一注册表同时生成模型工具定义并约束执行入口，避免“声明允许”和“实际可调”分离。
 TOOL_SPECS = {
+    "inspect_devices": (NoArgs, "检查应用契约登记的设备节点、类型与当前 Worker 用户的访问权限，并尽量列出打开该节点的进程；"
+                        "无权限进程不可见，不能证明设备正常工作。"),
     "inspect_ros_topic": (NoArgs, "查询本次故障 Topic 在 ROS Master 上登记的发布者、订阅者和消息类型。"
                           "登记不证明节点仍存活或消息仍在到达。"),
+    "inspect_execution": (
+        MetricArgs,
+        "检查故障关联的启动实例，读取退出码、进程状态、内存和短窗口 CPU/日志写入变化。"
+        "ROS launch 场景读取启动器及已记录的节点退出信息，CPU 或日志无变化不能单独证明卡死。",
+    ),
     "get_application_contract": (NoArgs, "读取本次事件的应用契约、组件和健康标准。"),
-    "inspect_process": (NoArgs, "检查受管组件的真实进程状态、启动实例、内存与遥测。"),
+    "inspect_process": (
+        ProcessArgs,
+        "查 ROS 节点：不传 node 列出登记节点；传 node 运行 rosnode info，返回 pid 与连接。",
+    ),
     "query_metrics": (
         MetricArgs,
         "采样输入输出速率和新鲜度。in_flight_processing_age_ms 是未完成样本耗时，"
@@ -212,27 +292,43 @@ TOOL_SPECS = {
         LogArgs,
         "查受管组件日志。limit 控制保存到证据的条数。大型结果只返回最新一页作为预览。"
         "回看此前的记录时，按证据 ID 用 read_evidence 从 offset=0 分页。"
-        "确需查看后续日志时，用上次日志结果的 observed_at 作为 since。",
+        "按时间查询须参考返回结果的时间范围；Runner 控制台结果只覆盖事件发生前的片段。",
     ),
-    "get_recent_config_changes": (NoArgs, "读取受管应用的配置变更记录和当前配置版本。"),
+    "get_recent_config_changes": (
+        ConfigArgs,
+        "查 ROS 参数：不传 names 只列参数名；传 names（最多 5 个）返回对应参数值。",
+    ),
     "read_evidence": (
         EvidenceArgs,
-        "按证据 ID 回取本次调查的原始观测。日志默认每页 20 条，按需用 next_offset 续查。"
+        "按证据 ID 回取本次调查的原始观测。日志默认每页 50 条；next_offset 为空表示已到末尾。"
         "用 fields 缩小返回字段；省略的超长行位置列在 omitted_rows。"
         "原始指标 processing_age_ms 指当前在途耗时，"
         "processing_latency_ms 指上次已完成样本耗时。",
     ),
     "retrieve_cases": (CaseArgs, "检索适用于当前应用版本/组件的已验证历史经验；不代表当前根因。"),
+    "draft_case": (
+        DraftCaseArgs,
+        "把本次有现场证据支持的结论写成草稿案例。草稿不参与检索，需人工确认"
+        "（robotops confirm-case）后才生效；没有证据支撑的根因不要写入。",
+    ),
+    "read_knowledge": (
+        KnowledgeArgs,
+        "同时检索项目知识页和适用的历史案例。只用于产生假设，不能作为已确认原因的现场证据。",
+    ),
     "update_working_memory": (
         WorkingMemory,
         "仅在后续还需多轮取证时保存事实、假设和待查问题；支持和反对引用均保护原文。"
         "已经可以交报告时直接提交。成功回执只包含记忆版本和受保护引用。",
     ),
 }
-DIRECT_OBSERVATION_TOOLS = {"inspect_process", "query_metrics", "search_logs", "get_recent_config_changes"}
+DIRECT_OBSERVATION_TOOLS = {
+    "inspect_devices", "inspect_execution", "inspect_process", "query_metrics", "search_logs", "get_recent_config_changes",
+}
 # 能"确认"假设的证据工具：必须是真正查了现场的探针。
 # 触发观测（ros1_topic_observation）、退出记录、历史案例和应用契约只能说明现象或方向。
 CONFIRMABLE_OBSERVATION_TOOLS = DIRECT_OBSERVATION_TOOLS | {"inspect_ros_topic"}
+# 知识页和案例一样只产假设；不要在报告校验里放开，否则模型可以拿它"确认"原因。
+KNOWLEDGE_TOOLS = {"read_knowledge"}
 
 
 def tool_definitions(allowed: Collection[str] | None = None) -> list[dict]:
@@ -364,27 +460,56 @@ class ToolGateway:
             return {
                 **cached, "view": "previous_complete_log_scan",
                 "note": "此前完整日志已覆盖当时的数据。本次未重新读取。"
-                "通过 read_evidence 查看原文。确需后续日志时用该 observed_at 作为 since。",
+                "结果与上次相同，不要重复搜索。",
             }
         observed_at = utc_now()
         try:
             if name == "get_application_contract":
                 data = self.store.contract(self.incident["app_id"])
+            elif name == "inspect_devices":
+                devices = self.store.contract(self.incident["app_id"]).get("devices", {})
+                if not devices:
+                    raise ObservationUnavailable("No device nodes registered for this application")
+                users = _device_users(devices.values())
+                data = {
+                    "source": "device_nodes", "devices": {},
+                    "note": "占用列表只覆盖当前可读的 /proc；无权限进程不可见。",
+                }
+                for device_name, path in devices.items():
+                    try:
+                        info = os.stat(path)
+                    except FileNotFoundError:
+                        data["devices"][device_name] = {"path": path, "exists": False}
+                        continue
+                    except PermissionError:
+                        data["devices"][device_name] = {"path": path, "exists": None, "error": "permission_denied"}
+                        continue
+                    data["devices"][device_name] = {
+                        "path": path, "exists": True, "character_device": stat.S_ISCHR(info.st_mode),
+                        "mode": oct(stat.S_IMODE(info.st_mode)), "uid": info.st_uid, "gid": info.st_gid,
+                        "worker_can_read": os.access(path, os.R_OK, effective_ids=True),
+                        "worker_can_write": os.access(path, os.W_OK, effective_ids=True),
+                        "in_use_by": users.get(path, []),
+                    }
+            elif name == "inspect_process" and args.node:
+                if not isinstance(self.observer, RosProbeObserver):
+                    raise ObservationUnavailable("Node inspection requires the ROS probe observer")
+                data = self.observer.node_info(args.node)
+            elif name == "get_recent_config_changes" and args.names:
+                if not isinstance(self.observer, RosProbeObserver):
+                    raise ObservationUnavailable("Parameter reads require the ROS probe observer")
+                data = self.observer.parameter_values(args.names)
+            elif name == "inspect_execution":
+                data = self._inspect_execution(args.sample_seconds)
             elif name == "inspect_ros_topic":
                 fact = self.incident.get("ros_fact")
                 if fact is None:
                     raise ObservationUnavailable("This event has no ROS Topic observation")
                 topic = TypeAdapter(RosTopic).validate_python(fact["topic"])
-                try:
-                    result = subprocess.run(
-                        ["rostopic", "info", topic], capture_output=True, text=True,
-                        errors="replace", timeout=3, check=False,
-                    )
-                except subprocess.TimeoutExpired as exc:
-                    raise ObservationUnavailable("ROS Master query timed out") from exc
-                if result.returncode:
-                    raise ObservationUnavailable(result.stderr.strip()[:1024] or "ROS Topic query failed")
-                data = {"topic": topic, "registration": result.stdout[:4096]}
+                data = {
+                    "topic": topic,
+                    "registration": run_command(["rostopic", "info", topic]),
+                }
             elif name == "search_logs" and (
                 "execution_exit" in self.incident or "console_event" in self.incident
             ):
@@ -392,6 +517,25 @@ class ToolGateway:
                 data = self.store.execution_logs(
                     self.incident["id"], args.keyword, args.limit, args.since,
                 )
+            elif name == "draft_case":
+                contract = self.store.contract(self.incident["app_id"])
+                body = CaseLibrary(self.store).add(CaseCreate(
+                    app_id=contract["app_id"], app_version=contract["version"],
+                    components=list(args.components or contract["components"]),
+                    title=args.title, symptoms=args.symptoms,
+                    root_cause=args.root_cause, resolution=args.resolution,
+                    source_uri=f"run:{self.run_id}",
+                ))
+                data = {
+                    "case_id": body["id"], "state": "draft",
+                    "note": "草稿不参与检索；人工确认后生效（robotops confirm-case）。",
+                }
+            elif name == "read_knowledge":
+                data = search_knowledge(args.query, args.limit)
+                contract = self.store.contract(self.incident["app_id"])
+                data["cases"] = CaseLibrary(self.store).search(contract, args.query, limit=args.limit)
+                if data["cases"] and not data["pages"]:
+                    data["note"] = "知识页无匹配；已返回适用历史案例，不能代替当前现场证据。"
             elif name == "retrieve_cases":
                 try:
                     contract = self.store.contract(self.incident["app_id"])
@@ -427,13 +571,6 @@ class ToolGateway:
         # 不可用观测也要保留依据；但证据写入失败不能冒充工具成功，因此不在这里吞掉持久化错误。
         evidence_id = self.store.save_evidence(self.run_id, name, raw)
         reference = {"evidence_id": evidence_id, "raw_uri": f"evidence:{evidence_id}"}
-        if (
-            name == "search_logs" and raw["status"] == "ok"
-            and args.since is None and not args.keyword
-            and data.get("truncated") is False
-            and not data.get("malformed_lines") and not data.get("incomplete_tail")
-        ):
-            self._complete_log_scan = {"status": "ok", "observed_at": observed_at, **reference}
         result = {**raw, **reference}
         if name == "search_logs" and raw["status"] == "ok":
             log_key = log_rows_key(data)
@@ -441,8 +578,50 @@ class ToolGateway:
                 preview, page = _log_page(data, log_key)
                 payload = {**result, "data": preview, "view": "log_preview", "page": page}
                 entry = {"id": evidence_id, "tool": name, "raw": raw}
-                return _log_view(payload, entry, log_key, preview, page)
+                result = _log_view(payload, entry, log_key, preview, page)
+            if (args.since is None and not args.keyword and data.get("truncated") is False
+                    and not data.get("malformed_lines") and not data.get("incomplete_tail")):
+                self._complete_log_scan = result
         return result
+
+    def _inspect_execution(self, sample_seconds: float) -> dict:
+        exit_event = self.incident.get("execution_exit")
+        event = exit_event or self.incident.get("console_event")
+        if event is None:
+            raise ObservationUnavailable("No Runner execution is bound to this event")
+        execution_id = event["execution_id"]
+        execution = self.store.execution(execution_id)
+        identity = execution.pop("identity")
+        result = {"source": "runner", "execution": execution, "exit_event": exit_event}
+        if execution["finished_at"] is not None:
+            return {**result, "process": {"alive": False}}
+        if identity is None:
+            return {**result, "process": {"alive": None}, "note": "No recorded process identity"}
+
+        boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        if boot_id != identity["boot_id"]:
+            return {**result, "process": {"alive": False}, "note": "Host has rebooted"}
+
+        log = self.store.root / "executions" / f"{execution_id}.log"
+        before = process_info(identity["pid"])
+        if before.get("start_ticks") != identity["start_ticks"] or not before["alive"]:
+            return {**result, "process": {"alive": False}}
+        before_size = log.stat().st_size
+        started = monotonic()
+        sleep(sample_seconds)
+        after = process_info(identity["pid"])
+        if after.get("start_ticks") != identity["start_ticks"] or not after["alive"]:
+            execution = self.store.execution(execution_id)
+            execution.pop("identity")
+            return {**result, "execution": execution, "process": {"alive": False}}
+        return {
+            **result, "process": after,
+            "activity": {
+                "window_seconds": monotonic() - started,
+                "cpu_seconds": after["cpu_time_seconds"] - before["cpu_time_seconds"],
+                "console_bytes": log.stat().st_size - before_size,
+            },
+        }
 
     def _read_evidence(self, args: EvidenceArgs) -> dict:
         cache = self.store.evidence_page_cache

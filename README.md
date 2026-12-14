@@ -11,10 +11,36 @@ RobotOps 在机器人主机上运行。**C++ 负责 ROS 1 感知和 Topic 验收
 ### 故障数据如何流转
 
 1. **ROS 1 自动调查。** C++ 检测首条消息超时或发布后停发，先将来源、序号、时间和阈值写入 `ros-facts.db`，再通过 Unix Socket 通知 Python。Worker 按来源和序号将实时消息与数据库回放去重，把触发事实交给 Agent，并按需加载 Topic 排查 Skill。
-2. **异常退出与控制台错误调查。** Runner 记录普通命令或 ROS launch 节点的退出码和故障前控制台位置；应用继续运行时，Runner 也会按显式配置的字面量扫描控制台错误并建事件。systemd 监测负责已登记服务的退出事件。控制台事件会由同应用的 Worker 自动调查，并回查命中日志。退出事件保存现场，符合授权的 ROS launch 由 Runner 负责重启。
+2. **异常退出与控制台错误调查。** Runner 记录普通命令或 ROS launch 节点的退出码和故障前控制台位置；应用继续运行时，Runner 也会按显式配置的字面量扫描控制台错误并建事件。systemd 监测负责已登记服务的退出事件。控制台异常和待处理的进程异常退出由同应用的 Worker 自动调查，查询同一启动实例的退出码、进程状态和短窗口活动，并回查故障日志。符合授权的 ROS launch 由 Runner 负责重启。
 3. **证据与报告。** LangGraph 负责模型与工具往返。网关校验工具参数、应用范围与证据归属。长日志先给预览，再按原证据分页。上下文装配保留任务和关键证据，超过阈值按优先级裁剪。长调查还可用工作记忆记录假设、支持证据和反证。最终报告通过引用和原文校验后保存，逐轮请求可从快照回查。
 
+进程退出或控制台错误会加载进程故障 Skill。契约可用 `"devices": {"camera": "/dev/video0"}` 登记设备节点，Agent 可读取节点是否存在、类型、Worker 用户的读写权限，并尽量列出当前可读 `/proc` 中打开该节点的进程；无权限进程不可见，仍不能证明设备正常。`read_knowledge` 同时查询 Wiki 知识页和当前应用适用的已验证案例，历史经验只作为调查线索。
+
 ### 恢复如何验收
+
+应用契约可以通过 `recovery_actions` 登记固定的动作和验收命令。自动调查完成后，Agent 可选择动作名称与目标组件；Python 只执行登记的参数列表，随后执行验收命令。两者退出码均为零时记录 `PASSED` 并关闭事件，否则记录失败。每个事件最多执行一次，回执可在事件详情的 `action_receipt` 查看。动作和验收命令需使用绝对路径，不经过 shell；验收命令应检查真实业务，而非只检查进程是否启动。
+
+例如在登记应用的 JSON 中增加：
+
+```json
+{
+  "app_id": "camera",
+  "components": ["camera"],
+  "recovery_actions": {
+    "reconnect": {
+      "target": "camera",
+      "description": "设备断连时重新连接相机",
+      "command": ["/opt/camera/bin/reconnect"],
+      "verify": ["/opt/camera/bin/check-frames"],
+      "timeout_seconds": 30
+    }
+  }
+}
+```
+
+上述路径仅为格式示例，必须替换为实际安装且受信任的程序。Agent 只看到动作名称、目标和描述，不能自选命令或参数。已登记恢复动作的应用不能同时使用 `--restart-on-exit`。
+
+本机 Redis Streams 对照实验可执行 `uv run --extra redis python -m robotops_benchmarks.redis_streams`。实验使用专属临时 Stream 和临时数据库，验证已写入但未确认的消息重新领取与事件去重；它不调用模型、不执行恢复动作，也不替换现有 Socket + SQLite 事件路径。
 
 操作员通过 `--restart-on-exit` 授权 Runner 在指定 launch 异常退出后按原参数重启一次。新实例先过进程稳定检查，启用 `--verify-topic` 时再由 C++ 验收同一发布节点在原 Topic 上的连续新消息。业务验收 `PASSED` 后，Python 保存回执并关闭关联退出事件。
 
@@ -77,7 +103,7 @@ build/ros1_facts/robotops_ros1_facts camera /camera/image_raw 2000 \
 
 示例中，订阅后等不到首条消息的阈值是 **10 秒**，开始收到消息后的停发阈值是 **2 秒**。每个事实库绑定一个应用和一个 Topic，Worker 的 `--facts-db` 指向采集器写入的库。Python 将实时通知和只读回放按来源、序号去重。
 
-自动调查默认最多 6 次模型请求。Worker 在加载 Noetic 的环境中运行时，可通过 `inspect_ros_topic` 查询触发 Topic 的发布者、订阅者和消息类型，查询不依赖日志。ROS Master 不可访问时，工具明确返回不可用。触发事实随任务发送，有适用历史案例时可进一步检索。ROS Topic 事件由 Worker 自动调查。
+自动调查默认最多 6 次模型请求。ROS 事件的观测工具直接调用 ROS 1 标准命令：`rostopic info` 看发布者/订阅者登记，`rosnode list` 查看节点登记，`rostopic hz` 采样故障输出 Topic 的到达速率。命令统一经过 `run_command` 执行：不使用 shell、有超时，返回内容会截断；ROS Master 不可访问时工具明确返回不可用。触发事实随任务发送，有适用历史案例时可进一步检索。ROS Topic 事件和控制台事件由 Worker 自动调查。ROS 日志按应用读取。如将 `ROBOTOPS_LOG_ROOTS` 指向 `/var/log/robotops`，`camera` 事件只搜索 `/var/log/robotops/camera/`。
 
 ### 为一个独立的 ROS 1 launch 启用一次重启
 

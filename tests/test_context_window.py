@@ -109,7 +109,7 @@ def test_sdk_long_investigation_keeps_tool_pairs_and_retrievable_evidence(tmp_pa
     assert len(store.read_evidence(run["id"], references[1])["raw"]["data"]["lines"]) == 110
 
 
-@pytest.mark.parametrize("input_limit, expected_requests", [(6000, 1), (500, 0)])
+@pytest.mark.parametrize("input_limit, expected_requests", [(7000, 1), (500, 0)])
 def test_context_window_switches_to_report_only_or_finishes_locally(
     tmp_path, input_limit, expected_requests,
 ):
@@ -274,6 +274,29 @@ def test_window_retains_diagnostic_facts_and_prioritizes_explicit_evidence_reads
     assert "note" in reduced
 
 
+def test_window_retains_runner_exit_identity_and_activity():
+    evidence_id = "ev-" + "e" * 32
+    result = {"status": "ok", "evidence_id": evidence_id, "data": {
+        "source": "runner", "execution": {"id": "exec-old", "returncode": 17, "finished_at": "2026-12-10T00:00:00Z"},
+        "exit_event": {"execution_id": "exec-old", "process_name": "camera", "exit_code": 17},
+        "process": {"pid": 42, "alive": False}, "detail": "verbose " * 2000,
+    }}
+    history = [
+        {"role": "system", "content": "调查"}, {"role": "user", "content": "检查 camera"},
+        {"role": "assistant", "tool_calls": [{"id": "call", "type": "function",
+         "function": {"name": "inspect_execution", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "call", "content": canonical(result)},
+    ]
+    memory = {"version": 0, "protected_ids": [], "memory": WorkingMemory().model_dump()}
+    outgoing, manifest = assemble(history, memory)
+    fitted, audit = fit_context_window(history, outgoing, [], memory, manifest, ContextWindow(3000, 50000, 100))
+    assert audit["fits"] and audit["stage"] == "tool_references"
+    reduced = json.loads(fitted[-1]["content"])["data"]
+    assert reduced["execution"]["id"] == "exec-old"
+    assert reduced["exit_event"]["exit_code"] == 17
+    assert reduced["process"]["alive"] is False
+
+
 def test_evidence_pages_count_new_rows_without_a_second_read(tmp_path):
     store = Store(tmp_path)
     store.register(ApplicationContract(app_id="camera", components=["camera"]))
@@ -321,6 +344,26 @@ def test_evidence_pages_count_new_rows_without_a_second_read(tmp_path):
         assert not recovery.record_progress("read_evidence", page)
         narrower = gateway.execute("read_evidence", {**args, "offset": offset, "limit": 5, "fields": ["sample"]})
         assert not recovery.record_progress("read_evidence", narrower)
+
+
+def test_small_log_scan_returns_all_rows_without_paging(tmp_path):
+    store = Store(tmp_path)
+    store.register(ApplicationContract(app_id="camera", components=["camera"]))
+    incident = store.create_incident(IncidentCreate(app_id="camera", symptom="输出停滞"))
+    run_id = store.start_run(incident["id"], "fixture")
+    rows = [
+        {"at": "2026-11-25T00:00:00Z", "component": "camera", "sample": index}
+        for index in range(30)
+    ]
+
+    class Logs:
+        app_id = "camera"
+
+        def search_logs(self, keyword, limit, since):
+            return {"rows": rows, "truncated": False}
+
+    result = ToolGateway(store, Logs(), run_id).execute("search_logs", {"limit": 60})
+    assert "page" not in result and len(result["data"]["rows"]) == 30
 
 
 def test_evidence_page_cache_reuses_only_an_unchanged_authorized_source(tmp_path, monkeypatch):
@@ -509,3 +552,77 @@ def test_provider_context_rejection_retries_once_with_a_smaller_report_request(t
         assert last["actual_prompt_tokens"] == 300 and last["prompt_cache_hit_tokens"] == 100
         assert requests[1]["messages"] == requests[0]["messages"]
         assert [item["function"]["name"] for item in requests[1]["tools"]] == ["submit_report"]
+        assert requests[1]["tool_choice"] == {"type": "function", "function": {"name": "submit_report"}}
+
+
+def test_window_retains_device_changes_across_recovery():
+    from robotops_benchmarks.context import exchange
+
+    history = [{"role": "system", "content": "调查"}, {"role": "user", "content": "检查 camera"}]
+    before_id, after_id = ("ev-" + c * 32 for c in "ab")
+    for number, evidence_id, exists in ((1, before_id, False), (2, after_id, True)):
+        exchange(history, number, "inspect_devices", {
+            "status": "ok", "evidence_id": evidence_id,
+            "observed_at": f"2026-12-10T00:00:0{number}Z",
+            "data": {"source": "device_nodes", "devices": {
+                f"camera{i}": {
+                    "path": f"/dev/video{i}", "exists": exists,
+                    **({"in_use_by": [{"pid": n, "command": "camera-worker"} for n in range(100)]}
+                       if exists and i == 0 else {}),
+                }
+                for i in range(20)
+            }},
+        })
+    exchange(history, 3, "inspect_execution", {
+        "status": "ok", "evidence_id": "ev-" + "c" * 32,
+        "data": {"exit_event": {"process_name": "camera", "exit_code": 17},
+                 "detail": "verbose " * 3000},
+    })
+    memory = {"version": 0, "protected_ids": [], "memory": WorkingMemory().model_dump()}
+    outgoing, manifest = assemble(history, memory, "full")
+    fitted, audit = fit_context_window(history, outgoing, [], memory, manifest, ContextWindow(1000, 50000, 100))
+    assert audit["fits"] and "archive" in audit["stages"]
+    archive = json.loads(fitted[2]["content"])["archive"]
+    observations = {entry["evidence_id"]: entry for entry in archive}
+    for evidence_id, expected in ((before_id, False), (after_id, True)):
+        entry = observations[evidence_id]
+        assert entry["data"]["devices"]["camera0"]["path"] == "/dev/video0"
+        assert entry["data"]["devices"]["camera0"]["exists"] is expected
+        assert entry["observed_at"]
+
+
+def test_completed_steps_fold_general_observations_without_merging_times():
+    from robotops_benchmarks.context import exchange
+
+    before, after = ("ev-" + c * 32 for c in "12")
+    history = [{"role": "system", "content": "调查"}, {"role": "user", "content": "摄像头故障"}]
+    for number, eid, exists in ((1, before, False), (2, after, True)):
+        exchange(history, number, "inspect_devices", {
+            "status": "ok", "evidence_id": eid, "observed_at": f"2026-12-14T00:00:0{number}Z",
+            "data": {"devices": {"camera": {"path": "/dev/video0", "exists": exists}},
+                     "detail": "unneeded device details " * 100},
+        })
+    exchange(history, 3, "inspect_execution", {
+        "status": "ok", "evidence_id": "ev-" + "3" * 32,
+        "data": {"process": {"alive": True}},
+    })
+    working = WorkingMemory(completed_steps=[
+        {"summary": "恢复前设备不存在", "evidence_ids": [before]},
+        {"summary": "恢复后设备存在", "evidence_ids": [after]},
+    ])
+    snapshot = {"version": 1, "memory": working.model_dump(), "protected_ids": []}
+    outgoing, manifest = assemble(history, snapshot)
+    assert manifest["selected_view"] == "assembled"
+    archived = json.loads(outgoing[2]["content"])
+    assert [(entry["evidence_id"], entry["view"], entry["observed_at"]) for entry in archived["archive"]] == [
+        (before, "completed_step_reference", "2026-12-14T00:00:01Z"),
+        (after, "completed_step_reference", "2026-12-14T00:00:02Z"),
+    ]
+    assert [item["summary"] for item in archived["memory"]["memory"]["completed_steps"]] == [
+        "恢复前设备不存在", "恢复后设备存在",
+    ]
+    assert outgoing[-2:] == history[-2:]
+    assert working.references() == {before, after}
+    snapshot["protected_ids"] = [before]
+    outgoing, _ = assemble(history, snapshot)
+    assert json.loads(outgoing[2]["content"])["archive"][0]["view"] == "protected_raw"

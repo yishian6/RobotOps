@@ -18,8 +18,10 @@ from robotops.agent.context import ContextSnapshots
 from robotops.agent.workflow import investigate
 from robotops.config import Config
 from robotops.models import ApplicationContract, IncidentCreate
+from robotops.probes import RosProbeObserver
 from robotops.retrieval import CaseCreate, CaseLibrary
 from robotops.ros_facts import RosFact, investigate_fact, replay_facts, watch_facts
+from robotops.runner import run_application
 from robotops.storage import Store
 from robotops.tools import ToolGateway
 
@@ -27,10 +29,9 @@ from robotops.tools import ToolGateway
 def complete_with_ros_evidence(messages, _tools):
     fact = json.loads(messages[1]["content"])["incident"]["ros_fact"]
     assert fact["topic"] == "/smoke/output"
-    summary = (
-        "No first message since subscribing" if fact["kind"] == "topic_startup_timeout"
-        else "Topic stopped delivering messages"
-    )
+    summary = {
+        "topic_startup_timeout": "No first message since subscribing",
+    }.get(fact["kind"], "Topic stopped delivering messages")
     return {"message": {"role": "assistant", "content": json.dumps({
         "status": "needs_human", "summary": summary,
         "hypotheses": [{
@@ -57,7 +58,8 @@ def topic_fact():
     }).model_dump()
 
 
-def test_ros_fact_is_dispatched_once_with_original_evidence(tmp_path, topic_fact):
+def test_ros_fact_is_dispatched_once_with_original_evidence(tmp_path, topic_fact, monkeypatch):
+    monkeypatch.setattr("robotops.agent.workflow.has_knowledge_pages", lambda: True)
     store = Store(tmp_path)
     store.register(ApplicationContract(app_id="camera", components=["camera"]))
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -77,10 +79,15 @@ def test_ros_fact_is_dispatched_once_with_original_evidence(tmp_path, topic_fact
     assert "## ROS 1 Topic 静默排查" in prompt["messages"][0]["content"]
     assert prompt["skill"]["name"] == "ros1-topic-silence"
     assert len(prompt["skill"]["sha256"]) == 64
+    system = prompt["messages"][0]["content"]
+    assert "如提供 read_knowledge" in system and "retrieve_cases" not in system
     first = ContextSnapshots(store, run["id"]).get(1)
     assert {tool["function"]["name"] for tool in first["tools"]} == {
-        "inspect_ros_topic", "read_evidence", "submit_report",
+        "inspect_ros_topic", "inspect_process", "query_metrics",
+        "get_recent_config_changes",
+        "read_knowledge", "draft_case", "read_evidence", "update_working_memory", "submit_report",
     }
+    assert "## 先查积累的知识" in first["messages"][0]["content"]
     health = json.loads(first["messages"][1]["content"])["contract"]["health"]
     assert health == {"max_output_silence_seconds": 1.0}
     assert store.contract("camera")["health"]["min_input_hz"] == 5.0
@@ -104,7 +111,7 @@ def test_ros_topic_tool_queries_the_trigger_topic_without_logs(tmp_path, topic_f
         assert timeout == 3
         return subprocess.CompletedProcess(argv, 0, "Publishers: /camera", "")
 
-    monkeypatch.setattr("robotops.tools.subprocess.run", topic_info)
+    monkeypatch.setattr("robotops.probes.subprocess.run", topic_info)
     result = ToolGateway(store, None, run_id).execute("inspect_ros_topic", {})
     assert result["status"] == "ok"
     assert store.read_evidence(run_id, result["evidence_id"])["raw"]["data"] == {
@@ -112,7 +119,8 @@ def test_ros_topic_tool_queries_the_trigger_topic_without_logs(tmp_path, topic_f
     }
 
 
-def test_topic_skill_matches_stored_facts_and_keeps_the_same_tools(tmp_path, topic_fact):
+def test_topic_skill_matches_stored_facts_and_keeps_the_same_tools(tmp_path, topic_fact, monkeypatch):
+    monkeypatch.setattr("robotops.agent.workflow.has_knowledge_pages", lambda: False)
     store = Store(tmp_path)
     store.register(ApplicationContract(app_id="camera", components=["camera"]))
     prompts = []
@@ -178,7 +186,11 @@ def test_replay_distinguishes_missing_first_message_from_silence(tmp_path, topic
         RosFact.model_validate({**topic_fact, "last_message_at_ms": None})
     with pytest.raises(ValueError, match="below the configured threshold"):
         RosFact.model_validate({**startup, "silent_ms": 1})
-    write_fact_database(fact_db, startup, (1,))
+    write_fact_database(fact_db, startup, (1, 2))
+    with closing(sqlite3.connect(fact_db)) as db, db:
+        db.execute("ALTER TABLE topic_silences ADD COLUMN rate TEXT")
+        db.execute("UPDATE topic_silences SET rate='{}' WHERE sequence=1")
+    startup["sequence"] = 2
     assert replay_facts(store, "camera", fact_db) == 1
     assert store.ingest_ros_fact("camera", startup) is None
     incident, = store.incidents()
@@ -215,21 +227,39 @@ def test_worker_replays_missing_facts_and_pending_tasks_after_restart(tmp_path, 
     assert len(store.incidents()) == 3
 
 
-def test_worker_investigates_console_event_without_datagram(tmp_path, monkeypatch):
+@pytest.mark.parametrize("event", ["console_event", "execution_exit"])
+def test_worker_investigates_runner_event_without_datagram(tmp_path, monkeypatch, event):
     store = Store(tmp_path)
-    store.start_execution("camera", "exec-camera")
-    log = b"ERROR camera disconnected\n"
-    (tmp_path / "executions").mkdir()
-    (tmp_path / "executions" / "exec-camera.log").write_bytes(log)
-    incident_id = store.record_console_error("exec-camera", "ERROR", len(log))
+    command = [sys.executable, "-c", "print('ERROR camera disconnected'); raise SystemExit(17)"]
+    if event == "console_event":
+        command[-1] = "print('ERROR camera disconnected')"
+    options = {"error_patterns": ["ERROR"]} if event == "console_event" else {}
+    assert run_application(store, "camera", command, **options) == (0 if options else 17)
+    registered, = store.incidents()
+    incident_id = registered["id"]
+    assert event in store.incident(incident_id)
 
     class ConsoleClient:
         def __init__(self, _config):
             pass
 
         def complete(self, messages, tools):
-            if messages[-1]["role"] == "tool":
-                evidence_id = json.loads(messages[-1]["content"])["evidence_id"]
+            used = [message for message in messages if message["role"] == "tool"]
+            assert "沿当前执行实例排查" in messages[0]["content"]
+            if not used:
+                assert "inspect_execution" in {tool["function"]["name"] for tool in tools}
+                return {"message": {"role": "assistant", "tool_calls": [{
+                    "id": "execution", "type": "function",
+                    "function": {"name": "inspect_execution", "arguments": "{}"},
+                }]}}
+            if len(used) == 1:
+                data = json.loads(used[0]["content"])["data"]
+                assert data["process"]["alive"] is False
+                assert data["execution"]["returncode"] == (0 if options else 17)
+            else:
+                observation = json.loads(messages[-1]["content"])
+                assert "ERROR camera disconnected" in json.dumps(observation["data"])
+                evidence_id = observation["evidence_id"]
                 return {"message": {"role": "assistant", "content": json.dumps({
                     "status": "needs_human", "summary": "连接状态有待验证",
                     "recommended_action": {
@@ -284,10 +314,11 @@ def test_live_worker_picks_up_a_fact_without_a_datagram(tmp_path, topic_fact, mo
     (True, 6, 3, "update_working_memory"),
 ])
 def test_fallback_report_cites_trigger_observation(
-    tmp_path, topic_fact, has_cases, limit, expected_calls, reason,
+    tmp_path, topic_fact, has_cases, limit, expected_calls, reason, monkeypatch,
 ):
     store = Store(tmp_path)
     store.register(ApplicationContract(app_id="camera", components=["camera"]))
+    monkeypatch.setattr("robotops.agent.workflow.has_knowledge_pages", lambda: False)
     if has_cases:
         CaseLibrary(store).add(CaseCreate(
             app_id="camera", app_version="1", components=["camera"], title="Topic silence",
@@ -301,13 +332,17 @@ def test_fallback_report_cites_trigger_observation(
         call_count += 1
         if [tool["function"]["name"] for tool in tools] == ["submit_report"]:
             raise ModelError("Model could not finish the report")
-        expected = {"inspect_ros_topic", "read_evidence", "submit_report"}
+        expected = {
+            "inspect_ros_topic", "inspect_process", "query_metrics",
+            "get_recent_config_changes",
+            "draft_case", "read_evidence", "update_working_memory", "submit_report",
+        }
         if has_cases:
-            expected.add("retrieve_cases")
+            expected.add("read_knowledge")
         assert {tool["function"]["name"] for tool in tools} == expected
         return {"message": {"role": "assistant", "tool_calls": [{
             "id": f"memory-{call_count}", "type": "function",
-            "function": {"name": "update_working_memory", "arguments": "{}"},
+            "function": {"name": "update_working_memory", "arguments": '{"phase":"invalid"}'},
         }]}}
 
     incident_id = store.ingest_ros_fact("camera", topic_fact)
@@ -347,6 +382,97 @@ def stop_process(process):
         except subprocess.TimeoutExpired:
             os.killpg(process.pid, signal.SIGKILL)
             process.wait(timeout=5)
+
+
+@pytest.mark.skipif(
+    not os.environ.get("ROBOTOPS_ROS1_FACTS_BIN"),
+    reason="Requires a sourced ROS 1 Noetic environment",
+)
+def test_live_ros_probes_read_nodes_rate_and_project_logs(tmp_path, monkeypatch):
+    """
+        真实 Master 上验证命令行探针：节点列表、Topic 速率、项目日志。
+
+        这条测试专门防住"管道缓冲导致采样命令超时拿不到数据"这类只在真机出现的回归。
+    """
+    port = local_port()
+    project = tmp_path / "project"
+    (project / "camera" / "logs").mkdir(parents=True)
+    (project / "camera" / "logs" / "camera.log").write_text(
+        "[INFO] camera: start\n[ERROR] camera: calibration failed\n", encoding="utf-8",
+    )
+    for name, value in {
+        "ROS_MASTER_URI": f"http://127.0.0.1:{port}",
+        "ROS_IP": "127.0.0.1",
+        "ROS_HOME": str(tmp_path / "ros-home"),
+        "ROS_LOG_DIR": str(tmp_path / "ros-logs"),
+        "ROBOTOPS_LOG_ROOTS": str(project),
+    }.items():
+        monkeypatch.setenv(name, value)
+    env = {
+        **os.environ,
+        "ROS_MASTER_URI": f"http://127.0.0.1:{port}",
+        "ROS_IP": "127.0.0.1",
+        "ROS_HOME": str(tmp_path / "ros-home"),
+        "ROS_LOG_DIR": str(tmp_path / "ros-logs"),
+    }
+    code = """
+import time
+
+import rospy
+from std_msgs.msg import String
+
+rospy.init_node("robotops_probe_fixture")
+pub = rospy.Publisher("/smoke/output", String, queue_size=1)
+rate = rospy.Rate(20)
+end = time.time() + 30
+while time.time() < end and not rospy.is_shutdown():
+    pub.publish("frame")
+    rate.sleep()
+"""
+    with ExitStack() as cleanup:
+        def launch(command, name):
+            output = cleanup.enter_context((tmp_path / (name + ".log")).open("w"))
+            process = subprocess.Popen(
+                command, env=env, stdout=output, stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            cleanup.callback(stop_process, process)
+            return process
+
+        launch(["roscore", "-p", str(port)], "roscore")
+
+        def master_ready():
+            return subprocess.run(
+                ["rosnode", "list"], env=env, capture_output=True, check=False,
+            ).returncode == 0
+
+        wait_until(master_ready, timeout=30)
+        launch(["/usr/bin/python3", "-c", code], "publisher")
+
+        def publisher_ready():
+            listed = subprocess.run(
+                ["rosnode", "list"], env=env, capture_output=True, text=True, check=False,
+            ).stdout
+            return "/robotops_probe_fixture" in listed
+
+        wait_until(publisher_ready, timeout=20)
+        sleep(0.5)
+
+        observer = RosProbeObserver("camera", {"ros_fact": {"topic": "/smoke/output"}})
+        nodes = observer.inspect_process()["nodes"]
+        assert "/robotops_probe_fixture" in nodes
+
+        metrics = observer.query_metrics(1.0)
+        assert metrics["source"] == "rostopic hz"
+        assert metrics["average_rate_hz"] is not None, metrics["raw"]
+        assert 10 <= metrics["average_rate_hz"] <= 30
+
+        logs = observer.search_logs("calibration", 10, None)
+        assert logs["source"] == "project_log_files"
+        assert any("calibration failed" in row["text"] for row in logs["rows"])
+
+        parameters = observer.get_recent_config_changes()
+        assert isinstance(parameters["parameters"], list)
 
 
 @pytest.mark.skipif(

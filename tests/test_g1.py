@@ -156,6 +156,10 @@ def test_memory_scope_and_monotonic_counter_evidence(investigation):
     with pytest.raises(ValueError, match="outside"):
         memory.update(WorkingMemory(critical_ids=["ev-" + "f" * 32]))
     with pytest.raises(ValueError, match="outside"):
+        memory.update(WorkingMemory(completed_steps=[{
+            "summary": "检查完成", "evidence_ids": ["ev-" + "f" * 32],
+        }]))
+    with pytest.raises(ValueError, match="outside"):
         memory.update(WorkingMemory(focus_components=["other"]))
     assert memory.current() == cleared
     # 并发写入不能回退版本或覆盖另一请求新增的保护引用。
@@ -194,7 +198,7 @@ def test_log_query_reuses_complete_scan_and_can_read_fresh_logs(investigation):
     assert previous["evidence_id"] == complete["evidence_id"]
     assert previous["observed_at"] == complete["observed_at"]
     assert observer.calls == len(store.evidence_ids(run_id)) == 2
-    assert "data" not in previous
+    assert previous["data"]["rows"] == [{"message": "log-2"}]
     assert gateway.execute("search_logs", {"refresh": True})["status"] == "error"
     old_start = datetime.fromisoformat(complete["observed_at"]) - timedelta(seconds=1)
     assert gateway.execute("search_logs", {"since": old_start.isoformat()}) == previous
@@ -815,16 +819,20 @@ def test_case_is_never_accepted_as_current_root_cause(investigation):
     assert run["state"] == "FAILED" and "live probe" in run["error"]
 
 
-@pytest.mark.parametrize(("tool", "passed", "error"), [
-    ("retrieve_cases", False, "须引用本次调查"),
-    ("inspect_process", True, "已通过恢复验收"),
-    ("inspect_process", False, None),
+@pytest.mark.parametrize(("tool", "passed", "source", "error"), [
+    ("retrieve_cases", False, None, "须引用本次调查"),
+    ("inspect_process", True, None, "已通过恢复验收"),
+    ("inspect_process", False, None, None),
+    ("inspect_process", False, "rosnode list", "须引用本次调查"),
 ])
-def test_restart_suggestion_requires_observation_and_unverified_recovery(investigation, tool, passed, error):
+def test_restart_suggestion_requires_observation_and_unverified_recovery(investigation, tool, passed, source, error):
     store, contract, incident = investigation
     run_id = store.start_run(incident["id"], "fixture")
     evidence_id = store.save_evidence(run_id, tool, {
-        "status": "ok", "data": {"components": {"planner": {"process": {"alive": False}}}},
+        "status": "ok", "data": (
+            {"source": source, "nodes": ["/planner"]} if source
+            else {"components": {"planner": {"process": {"alive": False}}}}
+        ),
     })
     report = {
         **manual_report(),

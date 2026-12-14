@@ -6,14 +6,51 @@ import json
 import os
 import subprocess
 import sys
+from time import monotonic, sleep
 
 from fastapi.testclient import TestClient
 
 from robotops.agent.workflow import investigate
 from robotops.api import create_app
 from robotops.config import Config
+from robotops.observations import process_info
 from robotops.runner import MAX_SCAN_LINE_BYTES, ConsoleScanner, normalize_error_patterns
 from robotops.storage import Store
+from robotops.tools import ToolGateway
+
+
+def test_process_info_reports_threads_and_open_fds():
+    info = process_info(os.getpid())
+    assert info["alive"] is True
+    assert info["threads"] >= 1
+    assert isinstance(info["open_fds"], int)
+
+
+def test_inspect_execution_samples_the_running_command(tmp_path):
+    env = {**os.environ, "ROBOTOPS_DATA_DIR": str(tmp_path)}
+    command = [
+        sys.executable, "-m", "robotops.cli", "run", "--error-pattern", "ERROR", "camera",
+        "--", sys.executable, "-c", "import time; print('ERROR camera'); time.sleep(20)",
+    ]
+    runner = subprocess.Popen(command, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        store = Store(tmp_path)
+        deadline = monotonic() + 8
+        while not (incidents := store.incidents()) and monotonic() < deadline:
+            sleep(0.05)
+        incident, = incidents
+        run_id = store.start_run(incident["id"], "fixture")
+        gateway = ToolGateway(store, None, run_id)
+        result = gateway.execute("inspect_execution", {"sample_seconds": 0.1})
+        assert result["status"] == "ok", result
+        data = result["data"]
+        assert data["process"]["alive"] is True
+        assert data["process"]["pid"] != runner.pid
+        assert data["activity"]["window_seconds"] >= 0.1
+        assert data["activity"]["console_bytes"] == 0
+    finally:
+        runner.terminate()
+        runner.wait(timeout=10)
 
 
 def test_topic_acceptance_closes_only_the_original_incident(tmp_path):
@@ -179,6 +216,7 @@ def test_console_error_creates_one_incident_with_retrievable_log(tmp_path):
     logs = store.execution_logs(incident_id)
     assert logs["pattern"] == "calibration failed"
     assert logs["lines"] == ["normal", "Calibration FAILED"]
+    assert "不能用于判断事件后的日志" in logs["note"]
     assert store.incident(incident_id)["console_event"]["log_offset"] == len(
         b"normal\nCalibration FAILED\n"
     )
