@@ -147,20 +147,21 @@ class MemoryStore:
             else {"version": 0, "memory": WorkingMemory().model_dump(), "protected_ids": []}
         )
 
-    def update(self, memory: WorkingMemory, *, visible_evidence: set[str] | None = None):
+    def update(
+        self, memory: WorkingMemory, *, visible_evidence: set[str] | None = None, partial: bool = False,
+    ):
         """
             校验当前应用和运行引用；任一非法引用使整次更新失败，不保存半份记忆。
 
             Args:
-                memory (WorkingMemory): 已经通过 Schema 校验的完整工作记忆，不是对旧版本的局部补丁。
+                memory (WorkingMemory): 已经通过 Schema 校验的工作记忆。
+                partial: 工具只替换显式提交的字段，空列表清空该字段。
                 visible_evidence: 调用角色可见的证据范围，为 None 时使用本次运行的完整范围。
 
             Returns:
                 dict: 新记忆版本、完整结构化记忆及累计保护引用。
         """
         references = memory.references()
-        if visible_evidence is not None and not references <= visible_evidence:
-            raise ValueError("Memory cites evidence outside this agent's scope")
         incident = self.store.incident(self._incident_id)
         contract = self.store.contract(incident["app_id"])
         if not set(memory.focus_components) <= set(contract["components"]):
@@ -179,12 +180,23 @@ class MemoryStore:
                 (self.run_id,),
             ).fetchone()
             previous = json.loads(row[0]) if row else {"version": 0, "protected_ids": []}
+            if partial and row:
+                memory = WorkingMemory.model_validate({
+                    **previous["memory"], **memory.model_dump(exclude_unset=True),
+                })
+            if visible_evidence is not None and not (
+                memory.references() | set(previous["protected_ids"])
+            ) <= visible_evidence:
+                raise ValueError("Memory cites evidence outside this agent's scope")
+            body = memory.model_dump(mode="json")
+            if partial and body == previous.get("memory"):
+                return previous
             # 保护集合跨记忆版本只增不减；模型后续删去某个假设也不能顺带抹掉已有反证。
             protected.update(previous["protected_ids"])
-            # 正文是完整替换快照，保护集合则继承历史；排序使同一集合的序列化结果稳定。
+            # 存储完整快照，保护集合继承历史。
             result = {
                 "version": previous["version"] + 1,
-                "memory": memory.model_dump(mode="json"),
+                "memory": body,
                 "protected_ids": sorted(protected),
             }
             db.execute(

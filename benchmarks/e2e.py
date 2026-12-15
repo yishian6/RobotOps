@@ -335,11 +335,11 @@ def score_run(store: Store, run: dict, scenario: dict) -> dict:
         if item["raw"].get("status") == "ok":
             cited_tools.add(item["tool"])
     checks["evidence"] = bool(cited_tools & set(scenario["required_tools"]))
-    kind = report.get("recommended_action", {}).get("kind")
+    action = report.get("recommended_action", {})
+    kind = action.get("kind")
+    restart = kind == "restart_application" or (kind == "run_action" and action.get("action") == "restart")
     # 已知故障至少应给出下一步；断流/配置错误不能被建议重启下游掩盖。
-    checks["action"] = kind != "none" and (
-        not scenario["forbid_restart"] or kind != "restart_application"
-    )
+    checks["action"] = kind != "none" and not (scenario["forbid_restart"] and restart)
     return checks
 
 

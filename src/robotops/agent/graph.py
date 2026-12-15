@@ -84,7 +84,7 @@ class InvestigationGraph:
     def _request_message(
         self, outgoing: list[dict], tools: list[dict], tags: dict,
         sequence: int, deadline: float | None,
-    ) -> dict:
+    ) -> tuple[dict, int | None]:
         try:
             remaining = _remaining_time(deadline)
             if remaining is not None and isinstance(
@@ -117,7 +117,7 @@ class InvestigationGraph:
             self.store.trace(self.run_id, {**event, "message": None, "invalid_message": True})
             raise ModelError("Invalid model tool-call message") from exc
         self.store.trace(self.run_id, {**event, "message": message})
-        return message
+        return message, (event["usage"] or {}).get("prompt_tokens")
 
     def run(
         self,
@@ -141,7 +141,10 @@ class InvestigationGraph:
         is_branch = deadline is not None
         memory_enabled = any(tool["function"]["name"] == "update_working_memory" for tool in tools)
         context_sequence = 0
+        prefix_tokens = None
         closing = None
+        corrected = False
+        can_correct = False
 
         def fallback_report(reason):
             if is_branch:
@@ -157,27 +160,20 @@ class InvestigationGraph:
             tool, = (tool for tool in tools if tool["function"]["name"] == final_tool)
             return [tool]
 
-        def decision_view(base):
+        def decision_instruction():
             if closing:
-                reminder = f"本轮只调用 {final_tool} 提交报告，禁止更新记忆或继续查询；证据不足时说明待查项。"
-            else:
-                reminder = (
+                return {"closing_instruction": (
+                    f"本轮只调用 {final_tool} 提交报告，禁止更新记忆或继续查询；证据不足时说明待查项。"
+                )}
+            if recovery.stalled_rounds and not is_branch:
+                return {"progress_hint": (
                     "上轮未增加现场证据。先判断已登记的恢复动作是否适用，能决定下一步就直接提交报告。"
                     "仅为补齐影响决策的缺失信息继续取证，不重复读取已见记录。"
-                )
-            if base[-1]["role"] == "tool":
-                try:
-                    content = json.loads(base[-1]["content"])
-                except (TypeError, ValueError):
-                    content = None
-                if isinstance(content, dict):
-                    content.pop("progress_hint", None)
-                    content["closing_instruction" if closing else "progress_hint"] = reminder
-                    return [*base[:-1], {**base[-1], "content": json.dumps(content, ensure_ascii=False)}]
-            return [{**base[0], "content": base[0]["content"] + "\n" + reminder}, *base[1:]]
+                )}
+            return None
 
         def prepare_request(state, retry_limit):
-            nonlocal closing, context_sequence
+            nonlocal closing, context_sequence, can_correct
             _remaining_time(deadline)
             history = state["messages"]
             accepted, budget = self.budget.claim(reserve=1 if is_branch else 0)
@@ -190,6 +186,10 @@ class InvestigationGraph:
                 closing = "no_progress"
             elif closing is None and budget["remaining"] == budget["reserved_for_parent_report"]:
                 closing = "model_call_budget"
+            can_correct = (
+                closing == "no_progress" and not corrected
+                and budget["remaining"] > budget["reserved_for_parent_report"]
+            )
             audit = {"model_budget": budget, "stalled_tool_batches": recovery.stalled_rounds}
             budget_event = {
                 "type": "model_budget", **tags, **audit, "accepted": accepted, "report_only": closing,
@@ -201,20 +201,19 @@ class InvestigationGraph:
                 base, manifest = assemble(history, memory, self.context_strategy)
                 assembled = manifest.copy()
                 available = request_tools(closing)
-                if retry_limit is None and (closing or (recovery.stalled_rounds and not is_branch)):
-                    base = decision_view(base)
                 outgoing, window_audit = fit_context_window(
                     history, base, available, memory, manifest, self.context_window,
-                    retry_limit=retry_limit,
+                    retry_limit=retry_limit, instruction=decision_instruction(),
+                    prefix_tokens=prefix_tokens if available is tools else None,
                 )
                 if not window_audit["fits"] and closing is None:
                     initial = window_audit["before_estimated_tokens"]
                     closing = "context_window"
                     available = request_tools(closing)
                     manifest = assembled
-                    base = decision_view(base)
                     outgoing, window_audit = fit_context_window(
                         history, base, available, memory, manifest, self.context_window,
+                        instruction=decision_instruction(),
                     )
                     window_audit["before_all_tools_estimated_tokens"] = initial
                 if not window_audit["fits"]:
@@ -240,13 +239,17 @@ class InvestigationGraph:
             return outgoing, available, window_audit["after_estimated_tokens"]
 
         def call_model(state: InvestigationState) -> InvestigationState:
+            nonlocal prefix_tokens
             history = state["messages"]
             request = prepare_request(state, None)
             if request is None:
                 return {"messages": history, "report": fallback_report(closing)}
             outgoing, available, estimated = request
             try:
-                message = self._request_message(outgoing, available, tags, context_sequence, deadline)
+                message, used = self._request_message(outgoing, available, tags, context_sequence, deadline)
+                if (available is tools and len(outgoing) == 2 and outgoing == messages
+                        and type(used) is int and used > 0):
+                    prefix_tokens = used
             except ContextLengthError:
                 # Refit once with report-only tools and require a strictly smaller input.
                 request = prepare_request(state, estimated - 1)
@@ -254,7 +257,7 @@ class InvestigationGraph:
                     return {"messages": history, "report": fallback_report("context_window")}
                 outgoing, available, _ = request
                 try:
-                    message = self._request_message(outgoing, available, tags, context_sequence, deadline)
+                    message, _ = self._request_message(outgoing, available, tags, context_sequence, deadline)
                 except ModelError:
                     return {"messages": history, "report": fallback_report("context_window")}
             except ModelError:
@@ -282,13 +285,14 @@ class InvestigationGraph:
                     if closing is None:
                         raise
                     report = fallback_report(closing)
-            elif closing is not None and (
+            elif closing is not None and not can_correct and (
                 len(calls) != 1 or calls[0]["function"]["name"] != final_tool
             ):
                 report = fallback_report(closing)
             return {"messages": [*history, message], "report": report}
 
         def run_tools(state: InvestigationState) -> InvestigationState:
+            nonlocal corrected
             history = list(state["messages"])
             calls = history[-1]["tool_calls"]
             report = None
@@ -301,7 +305,9 @@ class InvestigationGraph:
                 function = call["function"]
                 name = function["name"]
                 arguments, parse_error = _tool_arguments(function["arguments"])
-                if arguments is None:
+                if closing and (name != final_tool or len(calls) != 1):
+                    result = {"status": "error", "error": f"本轮只能单独调用 {final_tool}，其他调用未执行。"}
+                elif arguments is None:
                     result = {
                         "status": "error",
                         "error": f"Tool arguments are not valid JSON: {parse_error}",
@@ -356,7 +362,10 @@ class InvestigationGraph:
                 })
             recovery.stalled_rounds = 0 if progressed else recovery.stalled_rounds + 1
             if closing is not None and report is None:
-                report = fallback_report(closing)
+                if can_correct:
+                    corrected = True
+                else:
+                    report = fallback_report(closing)
             return {"messages": history, "report": report}
 
         graph = StateGraph(InvestigationState)

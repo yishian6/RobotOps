@@ -40,6 +40,14 @@ def _ros_evidence_body(fact):
     }
 
 
+def filter_console_lines(lines: list[str], keyword: str, limit: int) -> dict:
+    """缓存和文件扫描使用相同的大小写匹配及尾部截取规则。"""
+    if keyword:
+        needle = keyword.casefold()
+        lines = [line for line in lines if needle in line.casefold()]
+    return {"lines": lines[-limit:], "truncated": len(lines) > limit}
+
+
 class Store:
     """
         应用、事件、运行记录及证据索引的本地存储入口。
@@ -315,6 +323,19 @@ class Store:
         """Reconcile interrupted work after taking the app's exclusive worker lock."""
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
+            # 调查完成后才执行动作。失去 Worker 时无法断言命令是否生效，禁止自动重放。
+            db.execute(
+                """UPDATE incidents SET state='NEEDS_HUMAN'
+                   WHERE app_id=? AND state='PROPOSED' AND id IN (
+                       SELECT incident_id FROM action_receipts WHERE state='RUNNING'
+                   )""", (app_id,),
+            )
+            db.execute(
+                """UPDATE action_receipts SET state='INTERRUPTED', detail=?, updated_at=?
+                   WHERE state='RUNNING' AND incident_id IN (
+                       SELECT id FROM incidents WHERE app_id=?
+                   )""", ("Worker 中断，动作结果未知，请核对业务状态", utc_now(), app_id),
+            )
             active = db.execute(
                 "SELECT r.id, r.incident_id FROM runs r JOIN incidents i ON i.id=r.incident_id "
                 "WHERE i.app_id=? AND r.state='RUNNING' AND ("
@@ -696,15 +717,14 @@ class Store:
                     fragment = fragment[1:]
                 else:
                     fragment = fragment.partition(b"\n")[2]
-            needle = keyword.casefold()
-            lines = [
-                line for line in fragment.decode(errors="replace").splitlines()
-                if needle in line.casefold()
-            ]
+            lines = fragment.decode(errors="replace").splitlines()
+        filtered = filter_console_lines(lines, keyword, limit)
+        if within_range and start:
+            filtered["truncated"] = True
         result = {
             "source": "captured_console", "runtime_id": record["execution_id"],
             "process_name": record["process_name"], "captured_at": observed_at,
-            "lines": lines[-limit:], "truncated": within_range and bool(start or len(lines) > limit),
+            **filtered,
             "note": "仅包含事件发生前的控制台片段，不能用于判断事件后的日志。",
         }
         if record["pattern"] is not None:
@@ -862,8 +882,8 @@ class Store:
         """
             提交调查结果，同时更新运行记录和所属事件的业务状态。
 
-            有 error 时运行为 FAILED，否则为 COMPLETED；报告为 proposed 时事件
-            标为 PROPOSED，其余情况为 NEEDS_HUMAN。已解决的事件保持 RESOLVED。
+            有 error 时运行为 FAILED，否则为 COMPLETED；报告为 proposed 且无需人工复核时
+            事件标为 PROPOSED，其余情况为 NEEDS_HUMAN。已解决的事件保持 RESOLVED。
             只有 RUNNING 可以转换为终态；并发或迟到的结束请求不能覆盖旧结果及新调查状态。
 
             Args:
@@ -882,7 +902,8 @@ class Store:
         if error is not None and not error.strip():
             raise ValueError("Investigation error must not be empty")
         state = "FAILED" if error else "COMPLETED"
-        incident_state = "PROPOSED" if report and report["status"] == "proposed" else "NEEDS_HUMAN"
+        manual = report and (report.get("recommended_action") or {}).get("kind") == "manual_review"
+        incident_state = "PROPOSED" if report and report["status"] == "proposed" and not manual else "NEEDS_HUMAN"
         if recovery_verified and state != "COMPLETED":
             raise ValueError("A verified recovery requires a completed report")
         if recovery_verified:

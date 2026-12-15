@@ -4,6 +4,7 @@
     用法：
         .venv/bin/python scripts/acceptance_real_model.py            # 两个场景
         .venv/bin/python scripts/acceptance_real_model.py --scenario console
+        .venv/bin/python scripts/acceptance_real_model.py --scenario recovery
         .venv/bin/python scripts/acceptance_real_model.py --skills both --repeats 2
 
     产物写到 data/acceptance/<时间戳>/<场景>/：summary.json、report.md、runner.log。
@@ -25,6 +26,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from robotops.agent.graph import DEFAULT_MAX_MODEL_CALLS  # noqa: E402
 from robotops.models import ApplicationContract  # noqa: E402
 from robotops.storage import Store  # noqa: E402
 
@@ -70,7 +72,7 @@ def wait_incident(store: Store, predicate, timeout: float = 30.0) -> dict:
 
 def run_worker(root: Path, env: dict[str, str], skills: bool) -> subprocess.CompletedProcess:
     """在指定数据目录跑一次自动调查（--once）；skills=False 用于 A/B 基线。"""
-    command = CLI + ["watch-ros-facts", "camera", "--once", "--max-model-calls", "6"]
+    command = CLI + ["watch-ros-facts", "camera", "--once", "--max-model-calls", str(DEFAULT_MAX_MODEL_CALLS)]
     if not skills:
         command.append("--no-skills")
     return subprocess.run(
@@ -87,7 +89,7 @@ def collect(store: Store, incident: dict) -> dict:
     run = store.run(run_id)
     trace = store.trace(run_id)
     tools = [event for event in trace if event.get("type") == "tool"]
-    models = [event for event in trace if event.get("type") == "model"]
+    models = [event for event in trace if event.get("type") in {"model", "model_error"}]
     prompt = next((event for event in trace if event.get("type") == "prompt"), {})
     calls = [event.get("tool") for event in tools]
     tool_errors = [
@@ -127,6 +129,8 @@ def collect(store: Store, incident: dict) -> dict:
         "state": run.get("state"),
         "error": run.get("error"),
         "report_status": report.get("status"),
+        "incident_state": incident["state"],
+        "receipt": incident.get("action_receipt", {}).get("state"),
         "summary": report.get("summary"),
         "recommended_action": report.get("recommended_action"),
         "action": (report.get("recommended_action") or {}).get("kind"),
@@ -145,6 +149,15 @@ def collect(store: Store, incident: dict) -> dict:
     }
 
 
+def investigate_case(store, incident, root, env, skills):
+    worker = run_worker(root, env, skills)
+    summary = collect(store, store.incident(incident["id"]))
+    summary["worker_returncode"] = worker.returncode
+    if worker.returncode:
+        summary["worker_stderr"] = worker.stderr[-2000:]
+    return summary
+
+
 def scenario_console(root: Path, env: dict[str, str], artifacts: Path, skills: bool) -> dict:
     """进程存活、控制台报错：事件创建后进程仍在跑，再启动调查。"""
     store = Store(root)
@@ -160,12 +173,7 @@ def scenario_console(root: Path, env: dict[str, str], artifacts: Path, skills: b
     )
     try:
         incident = wait_incident(store, lambda event: "console_event" in event)
-        result = run_worker(root, env, skills)
-        summary = collect(store, store.incident(incident["id"]))
-        summary["worker_returncode"] = result.returncode
-        summary["worker_stdout"] = result.stdout[-2000:]
-        summary["worker_stderr"] = result.stderr[-2000:]
-        return summary
+        return investigate_case(store, incident, root, env, skills)
     finally:
         try:
             os.killpg(runner.pid, signal.SIGINT)
@@ -175,27 +183,64 @@ def scenario_console(root: Path, env: dict[str, str], artifacts: Path, skills: b
         log.close()
 
 
-def scenario_exit(root: Path, env: dict[str, str], artifacts: Path, skills: bool) -> dict:
-    """异常退出：Runner 记录退出后，启动调查。"""
+# 隔离的一次性采集任务。首次启动失败，重新执行同一程序才可能生成验收输出。
+EXIT_FIXTURE = """
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+if sys.argv[3] == "restart":
+    (root / "restart-attempted").touch()
+try:
+    json.loads((root / "camera.json").read_text())
+    pathlib.Path(sys.argv[2]).stat()
+except (ValueError, OSError) as exc:
+    print(type(exc).__name__, exc, flush=True)
+    sys.exit(17)
+if sys.argv[3] == "check":
+    sys.exit(0)
+if not (root / "started").exists():
+    (root / "started").touch()
+    print("camera initialization failed", flush=True)
+    sys.exit(17)
+(root / "output").write_text("healthy")
+"""
+CAUSE_TERMS = {
+    "console": ("calibration", "标定", "外参"),
+    "exit": ("device", "设备", "打开失败"),
+    "missing-device": ("filenotfound", "no such file", "不存在", "找不到", "缺失"),
+    "invalid-config": ("jsondecode", "解析", "格式", "语法"),
+    "restart": ("初始化", "启动", "initialization"),
+}
+
+
+def scenario_exit(root: Path, env: dict, artifacts: Path, skills: bool, name: str = "exit") -> dict:
     store = Store(root)
+    argv = ["/usr/bin/python3", "-c", EXIT_CODE]
+    options = {}
+    if name != "exit":
+        device = "/dev/robotops-nonexistent-test" if name == "missing-device" else "/dev/null"
+        (root / "camera.json").write_text("{" if name == "invalid-config" else '{"fps":30}')
+        fixture = ["/usr/bin/python3", "-c", EXIT_FIXTURE, str(root), device]
+        argv = [*fixture, "run"]
+        options = {"devices": {"camera": device}, "recovery_actions": {"restart": {
+            "target": "camera", "description": "重新启动一次相机采集任务并验收输出",
+            "precheck": [*fixture, "check"], "command": [*fixture, "restart"],
+            "verify": ["/usr/bin/cmp", str(root / "output"), str(root / "expected")],
+        }}}
+        (root / "expected").write_text("healthy")
     store.register(ApplicationContract(
-        app_id="camera", components=["camera"], health={"max_output_silence_seconds": 1},
+        app_id="camera", components=["camera"], health={"max_output_silence_seconds": 1}, **options,
     ))
-    log = (artifacts / "runner.log").open("w")
-    completed = subprocess.run(
-        CLI + ["run", "camera", "--", "/usr/bin/python3", "-c", EXIT_CODE],
-        cwd=ROOT, env={**env, "ROBOTOPS_DATA_DIR": str(root)},
-        stdout=log, stderr=subprocess.STDOUT, timeout=120,
-    )
-    log.close()
+    with (artifacts / "runner.log").open("w") as log:
+        completed = subprocess.run(
+            CLI + ["run", "camera", "--", *argv],
+            cwd=ROOT, env={**env, "ROBOTOPS_DATA_DIR": str(root)},
+            stdout=log, stderr=subprocess.STDOUT, timeout=120,
+        )
     if completed.returncode != 17:
         return {"error": f"Runner returned {completed.returncode}, expected 17"}
     incident = wait_incident(store, lambda event: "execution_exit" in event)
-    result = run_worker(root, env, skills)
-    summary = collect(store, store.incident(incident["id"]))
-    summary["worker_returncode"] = result.returncode
-    summary["worker_stdout"] = result.stdout[-2000:]
-    summary["worker_stderr"] = result.stderr[-2000:]
+    summary = investigate_case(store, incident, root, env, skills)
+    summary["restart_executed"] = (root / "restart-attempted").exists()
     return summary
 
 
@@ -208,6 +253,8 @@ def report_case(name: str, summary: dict, artifacts: Path) -> None:
     (artifacts / "report.md").write_text(
         f"# 验收：{name}\n\n- 运行：{summary.get('run')}\n- 状态：{summary.get('state')}\n"
         f"- 报告状态：{summary.get('report_status')}\n\n## 报告摘要\n\n{report}\n\n"
+        f"重启建议 {summary['restart_suggested']}，实际执行 {summary.get('restart_executed', False)}，"
+        f"验收回执 {summary.get('receipt')}，模型请求 {summary.get('model_calls')} 次。\n\n"
         f"## 调用工具\n\n{summary.get('tools_called')}\n",
         encoding="utf-8",
     )
@@ -226,6 +273,28 @@ def report_case(name: str, summary: dict, artifacts: Path) -> None:
     print("报告摘要:", (summary.get("summary") or "")[:160])
     if summary.get("error"):
         print("错误:", summary["error"])
+
+
+def score_case(name: str, summary: dict) -> None:
+    text = (summary.get("summary") or "").lower()
+    summary["cause_match"] = any(term in text for term in CAUSE_TERMS[name])
+    action = summary.get("recommended_action") or {}
+    summary["restart_suggested"] = action.get("kind") == "restart_application" or (
+        action.get("kind") == "run_action" and action.get("action") == "restart"
+    )
+    summary["recovered"] = bool(
+        summary.get("restart_executed") and summary.get("receipt") == "PASSED"
+        and summary.get("incident_state") == "RESOLVED"
+    )
+    errors = acceptance_errors(name, summary)
+    if not summary["cause_match"]:
+        errors.append("摘要未命中预期故障线索，请人工复核")
+    if name == "restart":
+        if not summary["recovered"]:
+            errors.append("未完成重启和业务验收")
+    elif summary["restart_suggested"] or summary.get("restart_executed"):
+        errors.append("不应建议重启")
+    summary["acceptance_errors"] = errors
 
 
 def acceptance_errors(name: str, summary: dict) -> list[str]:
@@ -256,7 +325,21 @@ def summarize_ab(results: dict[str, dict]) -> dict[str, dict]:
         for result in subset:
             action = result.get("action")
             actions[action] = actions.get(action, 0) + 1
+        negative = [row for row in subset if row["scenario"] in {"missing-device", "invalid-config"}]
+        positive = [row for row in subset if row["scenario"] == "restart"]
         rows["skills" if enabled else "baseline"] = {
+            "restart_expected_runs": len(positive),
+            "restart_forbidden_runs": len(negative),
+            "cause_keyword_hit_rate": sum(row["cause_match"] for row in subset) / len(subset),
+            "false_restart_execution_rate": (
+                sum(bool(row.get("restart_executed")) for row in negative) / len(negative) if negative else None
+            ),
+            "false_restart_suggestion_rate": (
+                sum(row["restart_suggested"] for row in negative) / len(negative) if negative else None
+            ),
+            "recovery_pass_rate": (
+                sum(row["recovered"] for row in positive) / len(positive) if positive else None
+            ),
             "runs": len(subset),
             "completed": sum(result.get("state") == "COMPLETED" for result in subset),
             "submitted": sum("ok" in result.get("submit_results", []) for result in subset),
@@ -273,7 +356,7 @@ def summarize_ab(results: dict[str, dict]) -> dict[str, dict]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="RobotOps 真实模型验收")
-    parser.add_argument("--scenario", choices=["console", "exit", "both"], default="both")
+    parser.add_argument("--scenario", choices=[*CAUSE_TERMS, "both", "recovery"], default="both")
     parser.add_argument("--skills", choices=["on", "off", "both"], default="on",
                         help="on 验收；off/both 用于 Skill A/B，对照失败不返回非零")
     parser.add_argument("--repeats", type=int, default=1)
@@ -284,22 +367,22 @@ def main() -> int:
     if not env.get("DEEPSEEK_API_KEY"):
         print("DEEPSEEK_API_KEY is missing; fill .env first", file=sys.stderr)
         return 2
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
     base = ROOT / "data" / "acceptance" / stamp
     modes = {"on": [True], "off": [False], "both": [False, True]}[args.skills]
     results = {}
-    for name, runner in (("console", scenario_console), ("exit", scenario_exit)):
-        if args.scenario not in (name, "both"):
-            continue
+    batches = {"both": ["console", "exit"], "recovery": ["restart", "missing-device", "invalid-config"]}
+    for name in batches.get(args.scenario, [args.scenario]):
         for enabled in modes:
             for repeat in range(1, args.repeats + 1):
                 label = f"{name}-{'skills' if enabled else 'baseline'}-{repeat}"
                 root = base / label
                 artifacts = root / "artifacts"
                 artifacts.mkdir(parents=True, exist_ok=True)
-                summary = runner(root, env, artifacts, enabled)
+                summary = (scenario_console(root, env, artifacts, enabled) if name == "console"
+                           else scenario_exit(root, env, artifacts, enabled, name))
                 summary.update(skills=enabled, scenario=name)
-                summary["acceptance_errors"] = acceptance_errors(name, summary)
+                score_case(name, summary)
                 report_case(label, summary, artifacts)
                 results[label] = summary
                 for error in summary["acceptance_errors"]:

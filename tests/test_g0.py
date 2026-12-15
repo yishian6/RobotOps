@@ -208,7 +208,8 @@ def test_last_request_reserves_the_report(runtime, submits_report):
     ])
 
 
-def test_investigation_stops_after_three_empty_log_checks(runtime):
+@pytest.mark.parametrize("corrects", [True, False])
+def test_investigation_stops_after_three_empty_log_checks(runtime, corrects):
     store, _, incident = runtime
     offered = []
 
@@ -228,11 +229,16 @@ def test_investigation_stops_after_three_empty_log_checks(runtime):
                 assert "progress_hint" in last
         offered.append(names)
         if names == {"submit_report"}:
-            return assistant_call("search_logs", {}, "ignored-final")
+            if corrects and len(offered) == 5:
+                return assistant_call("submit_report", report(), "corrected")
+            return assistant_call("search_logs", {}, f"ignored-final-{len(offered)}")
         return assistant_call("search_logs", {}, f"logs-{len(offered)}")
 
     run = investigate(store, Observer(), incident["id"], complete, "test-model")
-    assert len(offered) == 4 and offered[-1] == {"submit_report"}
+    assert len(offered) == 5 and offered[-2:] == [{"submit_report"}] * 2
+    last = ContextSnapshots(store, run["id"]).get(5)
+    assert "其他调用未执行" in last["messages"][-1]["content"]
+    assert (run["report"]["summary"] == report()["summary"]) is corrects
     assert run["state"] == "COMPLETED" and run["report"]["status"] == "needs_human"
     manifest = ContextSnapshots(store, run["id"]).get(4)["manifest"]
     assert manifest["report_only"] == "no_progress" and manifest["stalled_tool_batches"] == 3

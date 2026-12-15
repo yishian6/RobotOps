@@ -18,7 +18,11 @@ RobotOps 在机器人主机上运行。**C++ 负责 ROS 1 感知和 Topic 验收
 
 ### 恢复如何验收
 
-应用契约可以通过 `recovery_actions` 登记固定的动作和验收命令。自动调查完成后，Agent 可选择动作名称与目标组件；Python 只执行登记的参数列表，随后执行验收命令。两者退出码均为零时记录 `PASSED` 并关闭事件，否则记录失败。每个事件最多执行一次，回执可在事件详情的 `action_receipt` 查看。动作和验收命令需使用绝对路径，不经过 shell；验收命令应检查真实业务，而非只检查进程是否启动。
+Agent 根据现场证据选择 `recovery_actions` 中的动作和目标。Python 按登记的参数列表执行，每个事件最多尝试一次。事件详情中的 `action_receipt` 记录执行结果。
+
+1. 可选的 `precheck` 在执行前检查当前条件，例如设备是否存在、配置能否解析或旧进程是否已退出。只读检查返回零才允许继续。非零、无法启动或超时都会记录 `BLOCKED`，跳过动作。未配置时跳过预检。
+2. `command` 执行恢复，成功后由 `verify` 检查业务输出。两步都返回零才记录 `PASSED` 并关闭事件。任一步失败记录 `FAILED`。
+3. 同一运行实例的关联事件请求相同动作时，已有动作在执行就拦截。已有结果则优先复核业务状态，避免重复操作。
 
 例如在登记应用的 JSON 中增加：
 
@@ -30,6 +34,7 @@ RobotOps 在机器人主机上运行。**C++ 负责 ROS 1 感知和 Topic 验收
     "reconnect": {
       "target": "camera",
       "description": "设备断连时重新连接相机",
+      "precheck": ["/usr/bin/test", "-c", "/dev/video0"],
       "command": ["/opt/camera/bin/reconnect"],
       "verify": ["/opt/camera/bin/check-frames"],
       "timeout_seconds": 30
@@ -162,7 +167,7 @@ uv run robotops monitor
 | 普通观测原文 | `evidence/`，SQLite 索引保留运行归属和 SHA-256 |
 | 模型与工具轨迹、受管进程控制台 | `traces/` 和 `executions/` |
 
-从 `GET /incidents/{id}` 查触发事实和恢复回执，自动调查的运行 ID 在 `automatic_run_id`。用 `GET /runs/{run_id}` 看报告，用该运行下的 `/evidence/{evidence_id}` 回查原始证据。查看 `/trace` 中的 `context_sequence`，再查 `/contexts/{sequence}` 可还原模型当轮实际输入。运行 `COMPLETED` 表示报告已交付，事件 `RESOLVED` 表示原 Topic 的恢复验收通过。
+从 `GET /incidents/{id}` 查触发事实和恢复回执，自动调查的运行 ID 在 `automatic_run_id`。用 `GET /runs/{run_id}` 看报告，用该运行下的 `/evidence/{evidence_id}` 回查原始证据。查看 `/trace` 中的 `context_sequence`，再查 `/contexts/{sequence}` 可还原模型当轮实际输入。运行 `COMPLETED` 表示报告已交付，事件 `RESOLVED` 表示恢复验收通过。报告明确要求人工复核时，事件进入 `NEEDS_HUMAN`。Worker 重启后会把遗留的 `RUNNING` 动作标为 `INTERRUPTED`，保留已完成的诊断报告，不自动重放结果未知的动作。
 
 常用配置包括 `DEEPSEEK_API_KEY`、`ROBOTOPS_MODEL`、`ROBOTOPS_DATA_DIR` 和 `ROBOTOPS_CONTEXT_COMPACT_AFTER_TOKENS`。配置优先级为环境变量、TOML、默认值。默认输入估算裁剪阈值为 131,072 Token，模型总窗口单独配置。 [运行配置](config/robotops.toml)
 
@@ -189,3 +194,10 @@ uv run python -m robotops_benchmarks.e2e --provider scripted \
 ROBOTOPS_ROS1_FACTS_BIN="$PWD/build/ros1_facts/robotops_ros1_facts" \
   uv run pytest -q -rs
 ```
+
+
+### 恢复决策评估
+
+`uv run python scripts/acceptance_real_model.py --scenario recovery` 会调用真实模型，将隔离示例的故障信息、工具定义和观测发送给模型服务。默认运行三次独立调查，每次最多 8 次模型请求。可用 `--scenario restart`、`--scenario missing-device` 或 `--scenario invalid-config` 单独运行。
+
+测试使用一次性采集程序。启动故障场景必须重新运行并生成预期输出，设备缺失和配置损坏场景不应建议或执行重启。`data/acceptance/` 下的 `ab_summary.json` 分别统计误建议率、误执行率、恢复验收通过率、平均模型请求次数及 Token 用量。没有对应样本的比率为 `null`。摘要关键词命中只用于辅助人工复核。

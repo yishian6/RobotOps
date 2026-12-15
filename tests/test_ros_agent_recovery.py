@@ -10,6 +10,7 @@ import time
 
 import pytest
 
+from robotops.agent.context import ContextSnapshots
 from robotops.agent.graph import DEFAULT_MAX_MODEL_CALLS
 from robotops.config import Config
 from robotops.models import ApplicationContract
@@ -18,7 +19,9 @@ from robotops.storage import Store
 
 
 @pytest.mark.skipif(os.environ.get("ROS_DISTRO") != "noetic", reason="Requires sourced ROS 1 Noetic")
-def test_ros_exit_agent_selects_registered_recovery(tmp_path, monkeypatch):
+@pytest.mark.parametrize("missing", [False, True], ids=["restart", "missing-device"])
+def test_ros_exit_agent_selects_registered_recovery(tmp_path, monkeypatch, missing):
+    device = "/dev/robotops-nonexistent-test" if missing else "/dev/null"
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -42,9 +45,14 @@ import pathlib, sys, time
 import rospy
 from std_msgs.msg import String
 flag = pathlib.Path(sys.argv[1])
+try:
+    pathlib.Path(sys.argv[2]).stat()
+except FileNotFoundError as exc:
+    print(exc, flush=True)
+    sys.exit(17)
 if not flag.exists():
     flag.touch()
-    print('transient startup failure; restart is available', flush=True)
+    print('camera initialization failed', flush=True)
     sys.exit(17)
 rospy.init_node('robotops_agent_recovery_fixture')
 publisher = rospy.Publisher('/robotops_agent_recovery/output', String, queue_size=1)
@@ -56,7 +64,7 @@ while not rospy.is_shutdown():
     launch = package / "fixture.launch"
     launch.write_text(
         '<launch><node pkg="robotops_recovery_fixture" type="node.py" name="fixture" '
-        f'required="true" args="{tmp_path / "first"}" /></launch>'
+        f'required="true" args="{tmp_path / "first"} {device}" /></launch>'
     )
     start = tmp_path / "restart.py"
     start.write_text(
@@ -68,18 +76,20 @@ while not rospy.is_shutdown():
     )
     verify = tmp_path / "verify.py"
     verify.write_text(
-        "import subprocess,sys\n"
-        "r=subprocess.run(['/opt/ros/noetic/bin/rostopic','echo','-n','1',"
+        "import csv,subprocess,sys\n"
+        "r=subprocess.run(['/opt/ros/noetic/bin/rostopic','echo','-p','-n','3',"
         "'/robotops_agent_recovery/output'],capture_output=True,text=True,timeout=12)\n"
-        "sys.exit(0 if r.returncode == 0 and 'healthy' in r.stdout else 1)\n"
+        "rows=list(csv.reader(r.stdout.splitlines()))[1:]\n"
+        "sys.exit(0 if r.returncode == 0 and [row[-1] for row in rows] == ['healthy'] * 3 else 1)\n"
     )
     pid_file = tmp_path / "restarted.pid"
     store = Store(tmp_path / "data")
     monkeypatch.setenv("ROBOTOPS_DATA_DIR", str(store.root))
     store.register(ApplicationContract.model_validate({
-        "app_id": "camera", "components": ["camera"], "devices": {"camera": "/dev/null"},
+        "app_id": "camera", "components": ["camera"], "devices": {"camera": device},
         "recovery_actions": {"restart": {
             "target": "camera", "description": "重启受管 ROS 示例节点并检查恢复输出",
+            "precheck": ["/usr/bin/test", "-c", device],
             "command": [sys.executable, str(start), str(launch), str(tmp_path / "restart.log"), str(pid_file)],
             "verify": [sys.executable, str(verify)], "timeout_seconds": 20,
         }},
@@ -110,6 +120,10 @@ while not rospy.is_shutdown():
                       "hypotheses": [{"cause": "启动日志报告暂时性失败", "assessment": "supported", "evidence_ids": [evidence]}],
                       "recommended_action": {"kind": "run_action", "action": "restart", "target": "camera",
                                              "reason": "尝试登记的重启动作", "evidence_ids": [evidence]}}
+            if missing:
+                report = {"status": "needs_human", "summary": "设备文件不存在",
+                          "recommended_action": {"kind": "manual_review", "reason": "检查设备连接",
+                                                 "evidence_ids": [evidence]}}
             return {"message": {"role": "assistant", "tool_calls": [{"id": "report", "type": "function",
                 "function": {"name": "submit_report", "arguments": json.dumps(report)}}]}}
 
@@ -131,7 +145,15 @@ while not rospy.is_shutdown():
         assert run["state"] == "COMPLETED", run
         prompt, = (event for event in store.trace(run["id"]) if event["type"] == "prompt")
         assert prompt["skill"]["name"] == "process-fault"
+        task = ContextSnapshots(store, run["id"]).get(1)["messages"][1]
+        assert not {"automatic_run_id", "automatic_task_state", "state"} & json.loads(task["content"])["incident"].keys()
         incident = store.incident(incident_id)
+        if missing:
+            assert not pid_file.exists() and "action_receipt" not in incident
+            assert run["report"]["recommended_action"]["kind"] in {"manual_review", "collect_more_evidence"}
+            assert run["report"]["recommended_action"]["evidence_ids"]
+            return
+        assert run["report"]["recommended_action"]["action"] == "restart"
         assert incident["action_receipt"]["state"] == "PASSED", incident
         assert incident["state"] == "RESOLVED"
     finally:
