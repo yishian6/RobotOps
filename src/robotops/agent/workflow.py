@@ -8,7 +8,7 @@ from pydantic import ValidationError
 
 from ..config import ContextWindow
 from ..knowledge import has_knowledge_pages
-from ..models import DiagnosticReport
+from ..models import DiagnosticReport, get_runner_event
 from ..observations import ObservationSource, log_rows_key
 from ..probes import RosProbeObserver, log_roots, probe_observer
 from ..retrieval import CaseLibrary
@@ -124,6 +124,8 @@ def _usable_observation(entry: dict, target: str | None = None) -> bool:
         return False
     if target and data.get("component") not in (None, target):
         return False
+    if tool == "check_health":
+        return target is None and data.get("health") in {"healthy", "unhealthy"}
     if tool == "search_logs":
         for row in data.get(log_rows_key(data), ()):
             if isinstance(row, dict):
@@ -156,6 +158,14 @@ def _usable_observation(entry: dict, target: str | None = None) -> bool:
     return False
 
 
+def _reconnect_ready(device: str, batch: dict) -> bool:
+    """同批确认节点、实例和业务结果后，下一轮只需提交报告。"""
+    node = batch.get("inspect_devices", {}).get("devices", {}).get(device, {})
+    process = batch.get("inspect_execution", {}).get("process", {})
+    return (node.get("exists") is True and process.get("alive") is True
+            and batch.get("check_health", {}).get("health") in {"healthy", "unhealthy"})
+
+
 def _validate_report(
     content: str, *,
     store: Store,
@@ -165,6 +175,8 @@ def _validate_report(
     required_evidence_id: str | None,
     topic_recovery_passed: bool = False,
     recovery_actions: dict[str, str] | None = None,
+    health_actions: set[str] | None = None,
+    health_checks: dict[str, tuple[str, str]] | None = None,
 ) -> dict:
     """按当前角色可见的证据和应用契约校验报告。"""
     try:
@@ -199,10 +211,30 @@ def _validate_report(
         raise ModelError("恢复动作或目标未登记在当前应用契约中。")
     if action.target and action.target not in components:
         raise ModelError("Model suggested a target outside the application contract")
+    # none 只允许补齐复核参数。绝不从正文猜测动作，也不转换为 run_action。
+    if action.kind == "none" and validated.status == "proposed":
+        cited = [eid for eid in set(action.evidence_ids) if observations[eid]["tool"] == "check_health"]
+        if cited:
+            if len(cited) != 1:
+                raise ModelError("仅复核时请引用唯一的最新健康读数")
+            data = observations[cited[0]]["raw"].get("data") or {}
+            name, target = data.get("action"), data.get("component")
+            if (not name or not target or data.get("health") != "healthy"
+                    or action.action not in (None, name) or action.target not in (None, target)):
+                raise ModelError("复核建议与健康探针的动作、目标或状态不符")
+            action.action, action.target = name, target
+    needs_probe = action.kind == "run_action" and action.action in (health_actions or ())
+    if needs_probe or (action.kind == "none" and action.action):
+        if action.action not in (health_actions or ()) or action.target != (recovery_actions or {}).get(action.action):
+            raise ModelError("业务探针与目标不匹配")
+        latest = (health_checks or {}).get(action.action)
+        required = "unhealthy" if needs_probe else "healthy"
+        if not latest or latest[1] != required or latest[0] not in action.evidence_ids:
+            raise ModelError(f"该建议须引用对应动作最新的 {required} 业务探针证据。状态未知时请补证。")
     if action.kind in {"restart_application", "run_action"}:
         if topic_recovery_passed:
             raise ModelError("原事件的 Topic 已通过恢复验收，请复核回执并避免重复建议重启。")
-        if not any(_usable_observation(observations[eid], action.target) for eid in action.evidence_ids):
+        if not needs_probe and not any(_usable_observation(observations[eid], action.target) for eid in action.evidence_ids):
             raise ModelError("恢复建议须引用本次调查中与目标相关的进程状态、实测指标或非空日志。")
     _validate_stall_timing(validated, observations, components)
     result = validated.model_dump(mode="json")
@@ -251,15 +283,16 @@ def investigate(
     if type(max_model_calls) is not int or max_model_calls < 1:
         raise ValueError("Model-call budget must be a positive integer")
     report_instruction = _REPORT_INSTRUCTION
-    runner_event = "console_event" in incident or "execution_exit" in incident
-    if runner_event:
+    event = get_runner_event(incident)
+    runner_event = event is not None
+    empty_console = runner_event and event.get("log_end", event.get("log_offset")) == 0
+    if empty_console:
+        report_instruction += "\n事件发生时控制台快照为 0 字节，无日志可查。控制台安静不能证明业务中断。"
+    elif runner_event:
         report_instruction += (
-            "\n沿当前执行实例排查。控制台异常先看 inspect_execution 是否仍存活，再用 search_logs "
-            "核对报错上下文；已记录退出时核对退出码，先无关键词读取故障前后的日志，避免漏掉相邻行。"
-            "证据已经足够描述现象、影响和下一步时立即调用 submit_report；不要换关键词反复读同一份"
-            "日志。仅在结果被截断或缺字段时回读日志，翻页使用 next_offset。"
-            "日志错误不等于硬件、权限或代码根因已确认，不能据此排除其他原因或断言重启无效；"
-            "缺少区分证据时列为待查。"
+            "\n沿当前执行实例排查。控制台异常用 inspect_execution 确认实例状态；异常退出时核对退出码。"
+            "首次查日志不加关键词，保留报错上下文。仅在截断或缺字段时回读，翻页用 next_offset。"
+            "错误文本不能单独证明根因。"
         )
     if "ros_fact" in incident:
         report_instruction += "\n报告须引用触发调查的 Topic 观测。未观测到根因时如实列出缺少的现场信息。"
@@ -286,6 +319,15 @@ def investigate(
             report_instruction += (
                 "\n可根据现场证据选择已登记的 recovery_actions：推荐动作为 run_action，"
                 "action 填动作名称，target 填组件，引用相关现场证据。"
+            )
+        health_actions = {name for name, spec in contract.get("recovery_actions", {}).items()
+                          if spec.get("allow_health_check")}
+        if health_actions:
+            report_instruction += (
+                "\n首轮对相关的 allow_health_check 动作调用 check_health，与现场查询同批。"
+                "healthy 用 proposed 和 kind=none 申请仅复核，unhealthy 才可建议 run_action。"
+                "run_action 填 action、target。两种建议都须在 evidence_ids 引用唯一最新探针读数，并有 supported 假设。"
+                "unavailable 时补证，不能凭控制台安静推断业务中断。"
             )
         if ros_event and prompt.version != "investigation/v1":
             # Input-rate requirements do not describe this output Topic observation.
@@ -320,7 +362,7 @@ def investigate(
             "type": "function",
             "function": {
                 "name": SUBMIT_REPORT,
-                "description": "提交诊断报告，只引用本次调查可见的现场证据。",
+                "description": "单独提交报告。proposed 必须有至少一项 supported 假设，引用本轮探针证据。可写已确认的现象，未知根因标 unverified。",
                 "parameters": DiagnosticReport.model_json_schema(),
             },
         }
@@ -331,13 +373,15 @@ def investigate(
         omitted = set()
         if prompt.version != "investigation/v1":
             omitted.add("get_application_contract")
+        if not health_actions:
+            omitted.add("check_health")
         if not runner_event:
             omitted.add("inspect_execution")
         if not contract.get("devices"):
             omitted.add("inspect_devices")
         if not ros_event:
             omitted.add("inspect_ros_topic")
-        has_cases = CaseLibrary(store).has_applicable_cases(contract)
+        has_cases = not knowledge_skill and CaseLibrary(store).has_applicable_cases(contract, gateway.fault_kind)
         if prompt.version != "investigation/v1" or (automatic and not has_cases):
             # 没有适用案例时，检索工具只会返回空，不必占一轮。
             omitted.add("retrieve_cases")
@@ -366,17 +410,25 @@ def investigate(
                     function["description"] = (
                         "查 ROS 参数：不传 names 只列参数名；传 names（最多 5 个）返回参数值。"
                     )
+        # Runner 查询只读到触发时的偏移，之后新增的输出也不在这份快照内。
+        if empty_console:
+            omitted.add("search_logs")
         tools = [tool for tool in tools if tool["function"]["name"] not in omitted]
+        report_ready = None
+        if (gateway.fault_kind == "device_returned" and len(health_actions) == 1
+                and len(contract["recovery_actions"]) == 1):
+            report_ready = partial(_reconnect_ready, event["device"])
         report = graph.run(
             messages, [*tools, report_tool], execute,
             partial(
                 _validate_report, store=store, run_id=run_id, components=contract["components"],
                 visible_evidence=visible_evidence, required_evidence_id=evidence_id,
                 topic_recovery_passed=acceptance.get("state") == "PASSED",
+                health_actions=health_actions, health_checks=gateway.health_checks,
                 recovery_actions={name: item["target"] for name, item in contract.get("recovery_actions", {}).items()},
             ),
             memory.current, {"agent_role": role, "investigation_mode": "single"}, metadata,
-            final_tool=SUBMIT_REPORT, initial_evidence_ids=initial_evidence,
+            final_tool=SUBMIT_REPORT, initial_evidence_ids=initial_evidence, report_ready=report_ready,
         )
         store.finish_run(run_id, report=report)
     except Exception as exc:

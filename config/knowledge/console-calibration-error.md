@@ -1,11 +1,12 @@
 # 控制台 calibration failed
 
-- **最后核对**：2026-12-08
-- **来源**：Runner 控制台扫描、`console_events` 表、`GET /incidents/{id}/logs`
+- **适用事件**：console_event
+- **最后核对**：2026-12-15
+- **来源**：隔离实验 run-6737d28f30a348099afaee3fb6a83108、`runner_events` 表、`GET /incidents/{id}/logs`
 
 ## 现象
 
-Topic 照常在发，但控制台出现 `calibration failed` 一类错误。Topic 到达检测看不到，只有关键字扫描能捞出来。
+控制台出现 calibration failed 或 camera extrinsics missing 时，先查触发位置前的原文、实例和实际加载的配置。即使 Topic 仍在发，也要另查图像或标定质量。本次实验只注入错误文本，未测量图像。
 
 ## 判据
 
@@ -23,4 +24,4 @@ Topic 照常在发，但控制台出现 `calibration failed` 一类错误。Topi
 
 ## 待验证
 
-图像可用性的业务指标尚未接入；同一启动内同一规则只建一个事件，跨启动重复出现才说明稳定复现。
+图像可用性的业务指标尚未接入；同一未解决事件可以累计命中次数，解决后再次出现同类错误可以另建事件。

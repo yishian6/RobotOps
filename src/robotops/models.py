@@ -20,6 +20,13 @@ ServiceUnit = Annotated[
 ]
 
 
+def get_runner_event(incident: dict) -> dict | None:
+    for key in ("execution_exit", "console_event", "runtime_event"):
+        if key in incident:
+            return incident[key]
+    return None
+
+
 def utc_now() -> str:
     """
         生成用于事件与审计关联的 UTC 墙上时钟时间；不用于计算采样耗时。
@@ -65,6 +72,7 @@ class RecoveryAction(Model):
     precheck: ActionCommand | None = None
     command: ActionCommand
     verify: ActionCommand
+    allow_health_check: bool = Field(default=False, strict=True)
     timeout_seconds: int = Field(default=30, ge=1, le=120)
 
     @model_validator(mode="after")
@@ -92,6 +100,7 @@ class ApplicationContract(Model):
     components: list[Identifier]
     dependencies: dict[Identifier, list[Identifier]] = Field(default_factory=dict)
     health: HealthContract = Field(default_factory=HealthContract)
+    progress_file: str | None = Field(default=None, max_length=4096, pattern=r"^/")
     devices: dict[Identifier, str] = Field(default_factory=dict, max_length=20)
     recovery_actions: dict[Identifier, RecoveryAction] = Field(default_factory=dict, max_length=20)
 
@@ -110,6 +119,8 @@ class ApplicationContract(Model):
             raise ValueError("Components must be nonempty and unique")
         # 先保证所有依赖均在契约内且每组不重复，后面的图遍历才有明确的节点范围。
         known = set(self.components)
+        if self.progress_file and "\0" in self.progress_file:
+            raise ValueError("Progress path cannot contain NUL")
         if any(not path.startswith("/dev/") or ".." in path.split("/") or "\0" in path
                for path in self.devices.values()):
             raise ValueError("Device paths must be absolute paths under /dev")

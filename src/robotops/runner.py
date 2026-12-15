@@ -12,6 +12,7 @@ import signal
 import socket
 import subprocess
 import sys
+from collections.abc import Iterable, Iterator
 from contextlib import ExitStack
 from pathlib import Path
 from time import monotonic
@@ -66,20 +67,11 @@ class ConsoleScanner:
     """
         按行扫描合并后的标准输出，返回命中的错误规则。
 
-        一次执行内同一规则只报告一次；规则按字面量、忽略大小写匹配。
+        同一行的同一规则只报告一次；规则按字面量、忽略大小写匹配。
         超长行分段扫描，保留可能与下一段一起命中的末尾字节。
     """
 
     def __init__(self, patterns: tuple[str, ...]):
-        """
-            建立本次执行的扫描器。
-
-            Args:
-                patterns: 已校验的字面量规则；空元组时不匹配任何内容。
-
-            Returns:
-                None: 只保存规则、未完成行和已命中集合。
-        """
         self._patterns = tuple((pattern, pattern.casefold()) for pattern in patterns)
         self._matched: set[str] = set()
         self._buffer = b""
@@ -89,7 +81,7 @@ class ConsoleScanner:
 
     def feed(self, data: bytes, end: int) -> list[tuple[str, int]]:
         """返回新命中的规则及对应日志片段的结束字节位置。"""
-        if len(self._matched) == len(self._patterns):
+        if not self._patterns:
             return []
         offset = end - len(data) - len(self._buffer)
         *lines, self._buffer = (self._buffer + data).split(b"\n")
@@ -98,6 +90,7 @@ class ConsoleScanner:
         for line in lines:
             offset += len(line) + 1
             matches.extend((pattern, offset) for pattern in self._scan(line))
+            self._matched.clear()
         if len(self._buffer) > MAX_SCAN_LINE_BYTES:
             matches.extend((pattern, end) for pattern in self._scan(self._buffer))
             self._buffer = self._buffer[-self._overlap:]
@@ -109,23 +102,69 @@ class ConsoleScanner:
         self._buffer = b""
         return matches
 
-    def _scan(self, raw: bytes) -> list[str]:
-        """
-            对一行做字面量匹配，并更新执行内去重集合。
-
-            Args:
-                raw: 单行原始字节。
-
-            Returns:
-                list[str]: 该行首次命中的规则。
-        """
+    def _scan(self, raw: bytes) -> Iterator[str]:
         line = raw.decode("utf-8", errors="replace").casefold()
-        matches = []
         for pattern, folded in self._patterns:
             if pattern not in self._matched and folded in line:
                 self._matched.add(pattern)
-                matches.append(pattern)
-        return matches
+                yield pattern
+
+
+class RuntimeWatch:
+    """仅监测登记设备的消失和显式业务进度信号，不根据控制台安静推断死锁。"""
+
+    def __init__(self, contract: dict, now: float):
+        self.devices = {name: Path(path) for name, path in contract.get("devices", {}).items()}
+        self.present: dict[str, bool] = {}
+        self.progress = Path(contract["progress_file"]) if contract.get("progress_file") else None
+        self.timeout = contract["health"]["max_output_silence_seconds"]
+        self.last_change = self.next_check = now
+        self.stamp = None
+        self.stalled = False
+
+    def poll(self, now: float) -> list[dict]:
+        if now < self.next_check:
+            return []
+        self.next_check = now + min(1.0, self.timeout / 2)
+        events = []
+        for name, path in self.devices.items():
+            try:
+                info = path.stat()
+            except FileNotFoundError:
+                if self.present.get(name):
+                    self.present[name] = False
+                    events.append({"kind": "device_lost", "device": name, "path": str(path),
+                                   "symptom": f"设备节点消失：{name}"})
+            except OSError:
+                continue  # 访问失败无法确认设备是否已拔出。
+            else:
+                # 只有确认过断连才复查。首次发现节点属于正常启动。
+                if self.present.get(name) is False:
+                    events.append({"kind": "device_returned", "device": name, "path": str(path),
+                                   "inode": info.st_ino, "rdev": info.st_rdev,
+                                   "symptom": f"设备节点重新出现，待复核业务：{name}"})
+                self.present[name] = True
+        if self.progress:
+            try:
+                info = self.progress.stat()
+            except FileNotFoundError:
+                self.stamp = None
+            except OSError:
+                return events
+            else:
+                stamp = (info.st_ino, info.st_mtime_ns)
+                if self.stamp != stamp:
+                    self.stamp = stamp
+                    self.last_change = now
+                    self.stalled = False
+            if not self.stalled and now - self.last_change >= self.timeout:
+                self.stalled = True
+                events.append({"kind": "progress_stalled", "threshold_seconds": self.timeout,
+                               "silent_seconds": round(now - self.last_change, 3),
+                               "inode": self.stamp[0] if self.stamp else None,
+                               "mtime_ns": self.stamp[1] if self.stamp else None,
+                               "symptom": f"业务进度超过 {self.timeout:g} 秒未更新"})
+        return events
 
 
 def _topic_check(store: Store, app_id: str, topic: str, path: Path | None) -> tuple[str, dict]:
@@ -206,20 +245,8 @@ def _roslaunch_command(argv: list[str], event_fd: int) -> list[str]:
 
 def _drain_output(
     stream, selector: selectors.BaseSelector, log, scanner: ConsoleScanner,
-) -> list[tuple[str, int]]:
-    """
-        将已就绪的输出同时送往本地日志与当前终端，并扫描控制台错误。
-
-        Args:
-            stream: 子进程合并后的标准输出和标准错误流。
-            selector: 当前监听器，遇到 EOF 时移除该流。
-            log: 本次执行的原始日志。
-            scanner: 本次执行的控制台错误扫描器。
-
-        Returns:
-            list[tuple[str, int]]: 本批新命中的规则及日志字节位置。
-    """
-    matches = []
+) -> Iterator[tuple[str, int]]:
+    """输出同步写入原始日志和终端，按读取块交付命中位置。"""
     # 限制一次读取的批次大小，让高频业务输出也能让出处理退出事件和信号的机会。
     for _ in range(32):
         try:
@@ -228,13 +255,12 @@ def _drain_output(
             break
         if not data:
             selector.unregister(stream)
-            matches.extend(scanner.finish())
+            yield from scanner.finish()
             break
         log.write(data)
-        matches.extend(scanner.feed(data, log.tell()))
+        yield from scanner.feed(data, log.tell())
         sys.stdout.buffer.write(data)
         sys.stdout.buffer.flush()
-    return matches
 
 
 def run_application(
@@ -296,6 +322,10 @@ def _run_once(
     binary, acceptance = topic_check if topic_check else (None, None)
     store.start_execution(app_id, execution_id, restart_of=restart_of, topic_acceptance=acceptance)
     scanner = ConsoleScanner(error_patterns)
+    contract = store.contract(app_id)
+    watch = RuntimeWatch(contract, monotonic()) if contract.get("devices") or contract.get("progress_file") else None
+    if watch:
+        watch.poll(monotonic())
     process_name = Path(argv[0]).name
     stop_signal: int | None = None
     process = None
@@ -346,9 +376,15 @@ def _run_once(
             print(f"[robotops] {name} exited ({code}), incident {incident_id}", file=sys.stderr, flush=True)
             return incident_id
 
-        def record_console(matches: list[tuple[str, int]]):
+        def record_console(matches: Iterable[tuple[str, int]]):
+            groups = {}
             for pattern, offset in matches:
-                incident_id = store.record_console_error(execution_id, pattern, offset)
+                first, count, _ = groups.get(pattern, (offset, 0, offset))
+                groups[pattern] = first, count + 1, offset
+            for pattern, (first, count, latest) in groups.items():
+                incident_id = store.record_console_error(
+                    execution_id, pattern, first, count=count, latest=latest,
+                )
                 print(
                     f"[robotops] console error {pattern!r}, incident {incident_id}",
                     file=sys.stderr, flush=True,
@@ -406,6 +442,10 @@ def _run_once(
             selector.register(stream, selectors.EVENT_READ)
             while True:
                 returncode = process.poll()
+                if watch and returncode is None and stop_signal is None:
+                    for observation in watch.poll(monotonic()):
+                        incident_id = store.record_runtime_event(execution_id, log.tell(), observation)
+                        print(f"[robotops] {observation['symptom']}, incident {incident_id}", file=sys.stderr, flush=True)
                 ready = selector.select(timeout=0.1 if returncode is None else 0)
                 if not ready and returncode is not None:
                     break

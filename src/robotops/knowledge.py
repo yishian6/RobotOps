@@ -49,40 +49,44 @@ def _updated(text: str) -> str | None:
     return None
 
 
-def search_knowledge(query: str, limit: int = 3) -> dict:
-    """
-        按关键词在知识页里检索，返回页面标题、核对日期和命中段落。
+def incident_kind(incident: dict) -> str | None:
+    """只从已保存的观测取类型，退出和控制台合并时优先按退出处理。"""
+    for key in ("execution_exit", "console_event"):
+        if key in incident:
+            return key
+    return (incident.get("runtime_event") or incident.get("ros_fact") or {}).get("kind")
 
-        Args:
-            query: 关键词；按空白切分后，命中任意一个词即算匹配。
-            limit: 最多返回多少页。
 
-        Returns:
-            dict: 命中的页面和一句说明；知识目录为空时返回空列表。
-        """
-    query = query.strip()[:_MAX_QUERY]
-    tokens = [token.casefold() for token in query.split()] if query else []
-    pages = []
+def search_knowledge(query: str, limit: int = 3, *, fault_kind: str | None = None) -> dict:
+    """按命中词数排序，优先返回包含排查方法的正文，避免只摘录标题。"""
+    terms = set(query.strip()[:_MAX_QUERY].casefold().split())
+    ranked = []
     for name, text in _page_texts():
-        if len(pages) >= limit:
-            break
-        if tokens:
-            hit = next(
-                (line for line in text.splitlines()
-                 if any(token in line.casefold() for token in tokens)),
-                None,
-            )
-        else:
-            hit = None
-        if tokens and hit is None:
+        kinds = next((line.split("：", 1)[1].split() for line in text.splitlines()
+                      if line.startswith("- **适用事件**：")), [])
+        if fault_kind and kinds and fault_kind not in kinds:
             continue
-        excerpt = (hit or "").strip()[:_MAX_EXCERPT]
-        pages.append({
+        title = _title(text, name)
+        paragraphs = [line.strip() for line in text.splitlines()
+                      if line.strip() and not line.startswith(("#", "- **"))]
+
+        def score(line):
+            folded = line.casefold()
+            return sum(term in folded for term in terms)
+
+        excerpt = max(paragraphs, key=score, default=title)
+        relevance = score(title + " " + excerpt)
+        if terms and not relevance:
+            continue
+        ranked.append((relevance, {
+            "applicable": not fault_kind or fault_kind in kinds,
             "page": name,
-            "title": _title(text, name),
+            "title": title,
             "updated": _updated(text),
-            "excerpt": excerpt,
-        })
+            "excerpt": excerpt[:_MAX_EXCERPT],
+        }))
+    ranked.sort(key=lambda item: (item[1]["applicable"], item[0]), reverse=True)
+    pages = [page for _, page in ranked[:limit]]
     note = (
         "知识页只是历史经验，不能作为根因证据；引用时写页面名和最后核对日期。"
         if pages else "知识库里没有匹配页面；不要据此推断原因。"
