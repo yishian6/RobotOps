@@ -1,5 +1,6 @@
 """建立只读调查、校验诊断报告并保存运行结果。"""
 
+import json
 import re
 from datetime import datetime
 from functools import partial
@@ -8,7 +9,7 @@ from pydantic import ValidationError
 
 from ..config import ContextWindow
 from ..knowledge import has_knowledge_pages
-from ..models import DiagnosticReport, get_runner_event
+from ..models import DiagnosticReport, get_runner_event, utc_now
 from ..observations import ObservationSource, log_rows_key
 from ..probes import RosProbeObserver, log_roots, probe_observer
 from ..retrieval import CaseLibrary
@@ -258,6 +259,61 @@ def _with_trigger_evidence(store: Store, run_id: str, incident: dict) -> tuple[d
     }, evidence_id
 
 
+def _related_check(store, gateway, incident, contract, trigger_id, automatic):
+    """关联是线索。只有上游已验收且下游授权探针再次健康，才免去模型调查。"""
+    component = incident.get("component")
+    dependencies = contract.get("dependencies", {})
+    if not component or not dependencies:
+        return None
+    view = store.incident_relations(incident["id"])
+    rows = view["relations"]
+    if not rows:
+        return None
+    rows.sort(key=lambda row: abs(row["delta_ms"]))
+    view["omitted"] = max(0, len(rows) - 12)
+    view["relations"] = rows[:12]
+    view["upstream_candidates"] = sorted({
+        row["component"] for row in rows[:12] if row["direction"] == "upstream"
+    })
+    incident["related_incidents"] = view
+    if not automatic or not trigger_id or len(rows) != 1:
+        return None
+    parent = rows[0]
+    if (parent["direction"] != "upstream" or len(parent["path"]) != 2
+            or parent["kind"] not in ("topic_silent", "topic_startup_timeout")
+            or parent["state"] != "RESOLVED" or parent["receipt_state"] != "PASSED"
+            or parent["receipt_target"] != parent["component"]):
+        return None
+    finished_ms = int(datetime.fromisoformat(parent["receipt_at"]).timestamp() * 1000)
+    now_ms = int(datetime.fromisoformat(utc_now()).timestamp() * 1000)
+    if not (max(view["observed_at_ms"], parent["observed_at_ms"]) <= finished_ms <= now_ms
+            and now_ms - view["observed_at_ms"] <= 30000):
+        return None
+    checks = [name for name, spec in contract["recovery_actions"].items()
+              if spec["target"] == component and spec.get("allow_health_check")]
+    if len(checks) != 1:
+        return None
+    check = gateway.execute("check_health", {"action": checks[0]})
+    incident["related_health_check"] = check
+    if check.get("data", {}).get("health") != "healthy":
+        return None
+    refs = [trigger_id, check["evidence_id"]]
+    report = {
+        "status": "proposed",
+        "summary": "上游事件已验收，本组件业务探针当前健康。原静默根因未确认，仅复核。",
+        "hypotheses": [{"cause": "当前业务探针返回健康", "assessment": "supported",
+                        "evidence_ids": refs}],
+        "recommended_action": {"kind": "none", "target": component, "action": checks[0],
+                               "reason": "仅复核当前业务，不执行恢复命令", "evidence_ids": refs},
+    }
+    return _validate_report(
+        json.dumps(report), store=store, run_id=gateway.run_id, components=contract["components"],
+        visible_evidence=set(refs), required_evidence_id=trigger_id,
+        recovery_actions={checks[0]: component}, health_actions=set(checks),
+        health_checks=gateway.health_checks,
+    )
+
+
 def investigate(
     store: Store,
     observer: ObservationSource | None,
@@ -314,6 +370,23 @@ def investigate(
             # ROS 标准命令就是一套通用观测源：不需要按应用写适配器。
             observer = probe_observer(incident["app_id"], incident)
             gateway.observer = observer
+        verified = _related_check(store, gateway, incident, contract, evidence_id, automatic)
+        if incident.get("related_incidents"):
+            store.trace(run_id, {"type": "correlation", "view": incident["related_incidents"],
+                                 "verify_only": verified is not None})
+            if verified:
+                store.finish_run(run_id, report=verified)
+                return store.run(run_id)
+            report_instruction += (
+                "\nrelated_incidents 是关联线索，不是根因或动作证据。先核对上游，避免重复恢复。"
+                "已有 related_health_check 时使用该读数，除非需要重新采样。"
+            )
+        if contract.get("dependencies") and observer is not None:
+            report_instruction += (
+                "\n优先用可用的 query_metrics 检查上下游。结合 flow_analysis、rates 或 upstream_outputs "
+                "区分源断流、传输异常、输入正常但处理停滞。上游发布不代表下游收到，未知不是零。"
+                "候选与时间顺序不能证明因果，保留独立故障的可能，动作只能引用本轮目标现场证据。"
+            )
         model_contract = contract_for_model(contract)
         if contract.get("recovery_actions"):
             report_instruction += (
@@ -324,7 +397,7 @@ def investigate(
                           if spec.get("allow_health_check")}
         if health_actions:
             report_instruction += (
-                "\n首轮对相关的 allow_health_check 动作调用 check_health，与现场查询同批。"
+                "\n首轮对尚未检查的相关 allow_health_check 动作调用 check_health，与现场查询同批。"
                 "healthy 用 proposed 和 kind=none 申请仅复核，unhealthy 才可建议 run_action。"
                 "run_action 填 action、target。两种建议都须在 evidence_ids 引用唯一最新探针读数，并有 supported 假设。"
                 "unavailable 时补证，不能凭控制台安静推断业务中断。"

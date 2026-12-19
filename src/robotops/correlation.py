@@ -1,6 +1,50 @@
 """只读关联视图。时间接近且存在依赖路径仅表示值得排查。"""
 
 from collections import defaultdict, deque
+from math import isfinite
+
+
+def _hz(value):
+    return value if type(value) in (int, float) and 0 <= value and isfinite(value) else None
+
+
+def flow_analysis(contract: dict, metrics: dict, focus: str | None) -> dict:
+    """单次采样中的断点候选。区分上游发布、组件实际接收和组件输出。"""
+    dependencies = contract.get("dependencies", {})
+    rates = metrics.get("rates")
+    if not dependencies or not isinstance(rates, dict):
+        return {}
+    inputs, outputs = {}, {}
+    sources = {source for parents in dependencies.values() for source in parents}
+    scope = _parents(dependencies, focus) if focus else contract["components"]
+    for name in sorted(scope):
+        sample = rates.get(name)
+        if not isinstance(sample, dict):
+            continue
+        inputs[name] = _hz(sample.get("input_hz", sample.get("received_hz")))
+        # Pipeline 对所有组件都填充未使用的零计数，源看发送，处理器看完成。
+        key = "processed_hz" if dependencies.get(name) else "sent_hz"
+        outputs[name] = _hz(sample.get("output_hz", sample.get(key)))
+    candidates, affected = [], []
+    for name, rate in outputs.items():
+        parents = dependencies.get(name, [])
+        if rate != 0:
+            continue
+        if not parents and name in sources:
+            candidates.append({"component": name, "reason": "source_output_zero"})
+        elif parents and inputs[name] and inputs[name] >= contract.get("health", {}).get("min_input_hz", 0):
+            candidates.append({"component": name, "reason": "input_present_output_zero"})
+        elif inputs[name] == 0 and parents:
+            silent = [p for p in parents if outputs.get(p) == 0]
+            if silent:
+                affected.append({"component": name, "silent_upstream": silent})
+            elif all(outputs.get(p) for p in parents):
+                candidates.append({"component": name, "reason": "delivery_or_receive_gap",
+                                   "upstream": parents})
+    if not candidates and not affected:
+        return {}
+    return {"candidates": candidates, "possibly_affected": affected,
+            "note": "单窗候选，仅供排查。上游有输出不证明下游收到，未知不等于零。"}
 
 
 def _parents(graph, start):

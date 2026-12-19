@@ -5,6 +5,7 @@ import os
 import signal
 import stat
 import subprocess
+from datetime import datetime
 
 from ..models import ApplicationContract, RecoveryAction, utc_now
 from ..observations import ObservationUnavailable, inspect_progress
@@ -65,6 +66,25 @@ def _device_block(event: dict, contract: ApplicationContract) -> str | None:
     return None
 
 
+def _related_receipt(db, incident_id, action, contract):
+    """在认领事务内查同一应用、同动作同目标、上下游同时告警的其他回执。"""
+    if not contract.dependencies:
+        return None
+    view = Store.relations_in_transaction(db, incident_id)
+    prior = None
+    for row in view["relations"]:
+        if row["receipt_action"] != action["action"] or row["receipt_target"] != action["target"]:
+            continue
+        state = row["receipt_state"]
+        if state == "RUNNING":
+            return row
+        if state in ("PASSED", "FAILED", "INTERRUPTED"):
+            finished = datetime.fromisoformat(row["receipt_at"])
+            if view["observed_at_ms"] <= int(finished.timestamp() * 1000):
+                prior = row
+    return prior
+
+
 def execute_action(store: Store, run: dict) -> None:
     """仅自动执行本次已完成调查选择的登记动作，每个事件最多一次。"""
     report = run.get("report") or {}
@@ -121,6 +141,11 @@ def execute_action(store: Store, run: dict) -> None:
             ).fetchone()
             if previous and previous["state"] == "RUNNING":
                 blocked = "同一实例的恢复动作仍在执行"
+        linked = _related_receipt(db, incident_id, action, contract)
+        if linked and linked["receipt_state"] == "RUNNING":
+            blocked = "关联组件正在执行同一目标动作"
+        elif linked and not spec.allow_health_check:
+            blocked = "关联组件已认领同一目标动作，未授权业务复核，不重复执行"
         if blocked:
             _finish_action(db, incident_id, "BLOCKED", blocked)
             return
@@ -140,7 +165,7 @@ def execute_action(store: Store, run: dict) -> None:
                 blocked = "业务复核未通过，仅验收的报告不能执行恢复动作"
             elif (returned or spec.allow_health_check) and status not in (0, 1):
                 blocked = f"业务复核异常退出 {status}，未执行动作"
-        related = previous and saved["created_at"] <= previous["updated_at"]
+        related = linked or (previous and saved["created_at"] <= previous["updated_at"])
         if not (blocked or verified or related) and spec.precheck:
             stage = "恢复预检"
             status = _command(spec.precheck, spec.timeout_seconds)

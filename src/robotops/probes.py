@@ -12,6 +12,7 @@ import os
 import re
 import stat
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .observations import ObservationSource, ObservationUnavailable
@@ -84,7 +85,7 @@ class RosProbeObserver:
     """
         用 ROS 1 标准命令实现只读观测，服务任何应用，不需要按应用写适配器。
 
-        `topic` 来自本次事件的触发事实，所以模型不能把探针指向别的 Topic。
+        主 Topic 来自触发事实，额外采样仅限平台契约登记的直接上游，模型不能指定路径。
         命令都经 `run_command` 执行：无 shell、有超时、有输出上限。
     """
 
@@ -134,6 +135,33 @@ class RosProbeObserver:
             # 没采样到平均速率不等于速率为 0；可能是采样期内没有消息。
             result["note"] = "采样窗口内没有收到足够消息，无法计算平均速率；这不等于速率为 0。"
         return result
+
+    def sample_chain(self, contract: dict, seconds: float) -> dict:
+        """仅采样登记的直接上游输出，不把发布速率当作下游接收速率。"""
+        publishers = contract.get("topic_publishers", {})
+        component = publishers.get(self.topic)
+        parents = contract.get("dependencies", {}).get(component, [])
+        topics = sorted(t for t, owner in publishers.items() if owner in parents)
+        if not topics:
+            return self.query_metrics(seconds)
+
+        def sample(topic):
+            probe = self if topic == self.topic else RosProbeObserver(
+                self.app_id, {"ros_fact": {"topic": topic}},
+            )
+            try:
+                return probe.query_metrics(seconds)
+            except ObservationUnavailable as exc:
+                return {"topic": topic, "average_rate_hz": None, "error": str(exc)}
+
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            current, *others = pool.map(sample, [self.topic, *topics[:4]])
+        current["component"] = component
+        current["upstream_outputs"] = [
+            {"component": publishers[row["topic"]], **row} for row in others
+        ]
+        current["omitted_topics"] = len(topics) - len(others)
+        return current
 
     def search_logs(self, keyword: str, limit: int, since) -> dict:
         """Search only the configured directory for this application."""

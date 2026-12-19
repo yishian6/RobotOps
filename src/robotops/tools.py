@@ -16,6 +16,7 @@ from pydantic import AwareDatetime, Field, TypeAdapter, ValidationError
 
 from .agent.actions import check_health
 from .agent.memory import EvidenceID, MemoryStore, WorkingMemory
+from .correlation import flow_analysis
 from .evidence_cache import evidence_file_stamp
 from .knowledge import incident_kind, search_knowledge
 from .models import (
@@ -727,7 +728,12 @@ class ToolGateway:
         if name == "inspect_process":
             return self.observer.inspect_process()
         if name == "query_metrics":
-            return self.observer.query_metrics(args.sample_seconds)
+            contract = self.store.contract(self.incident["app_id"])
+            if isinstance(self.observer, RosProbeObserver):
+                return self.observer.sample_chain(contract, args.sample_seconds)
+            metrics = self.observer.query_metrics(args.sample_seconds)
+            flow = flow_analysis(contract, metrics, self.incident.get("component"))
+            return {**metrics, "flow_analysis": flow} if flow else metrics
         if name == "search_logs":
             return self.observer.search_logs(args.keyword, args.limit, args.since)
         if name == "get_recent_config_changes":

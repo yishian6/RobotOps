@@ -324,26 +324,35 @@ class Store:
             raise ValueError("Window must be 1 to 300 seconds")
         with self.connection() as db:
             db.execute("BEGIN")
-            contract = self._incident_contract(db, incident_id)
-            anchor = db.execute(
-                "SELECT * FROM incident_signals WHERE incident_id=?", (incident_id,),
-            ).fetchone()
-            if anchor is None:
-                return {"incident_id": incident_id, "component": None, "observed_at_ms": None,
-                        "window_seconds": window_seconds, "upstream_candidates": [], "relations": [],
-                        "reason": "unmapped_incident"}
-            center = anchor["observed_at_ms"]
-            radius = window_seconds * 1000
-            neighbors = db.execute(
-                """SELECT s.incident_id, s.component, s.observed_at_ms, s.kind, i.state
-                   FROM incident_signals s JOIN incidents i ON i.id=s.incident_id
-                   WHERE s.app_id=? AND s.observed_at_ms BETWEEN ? AND ? AND s.component!=?
-                   AND (? IS NULL OR s.execution_id IS NULL OR s.execution_id=?)
-                   ORDER BY s.observed_at_ms, s.incident_id""",
-                (anchor["app_id"], center-radius, center+radius, anchor["component"],
-                 anchor["execution_id"], anchor["execution_id"]),
-            )
-            return correlate(anchor, neighbors, contract.get("dependencies", {}), window_seconds)
+            return self.relations_in_transaction(db, incident_id, window_seconds)
+
+    @classmethod
+    def relations_in_transaction(cls, db, incident_id, window_seconds=30):
+        """Share one consistent view for investigation, scheduling and action claims."""
+        contract = cls._incident_contract(db, incident_id)
+        anchor = db.execute(
+            "SELECT * FROM incident_signals WHERE incident_id=?", (incident_id,),
+        ).fetchone()
+        if anchor is None:
+            return {"incident_id": incident_id, "component": None, "observed_at_ms": None,
+                    "window_seconds": window_seconds, "upstream_candidates": [], "relations": [],
+                    "reason": "unmapped_incident"}
+        center = anchor["observed_at_ms"]
+        radius = window_seconds * 1000
+        neighbors = db.execute(
+            """SELECT s.incident_id, s.component, s.observed_at_ms, s.kind, i.state,
+                      a.action AS receipt_action, a.state AS receipt_state, a.updated_at AS receipt_at,
+                      json_extract(r.report, '$.recommended_action.target') AS receipt_target
+               FROM incident_signals s JOIN incidents i ON i.id=s.incident_id
+               LEFT JOIN action_receipts a ON a.incident_id=s.incident_id
+               LEFT JOIN runs r ON r.id=a.run_id
+               WHERE s.app_id=? AND s.observed_at_ms BETWEEN ? AND ? AND s.component!=?
+               AND (? IS NULL OR s.execution_id IS NULL OR s.execution_id=?)
+               ORDER BY s.observed_at_ms, s.incident_id""",
+            (anchor["app_id"], center-radius, center+radius, anchor["component"],
+             anchor["execution_id"], anchor["execution_id"]),
+        )
+        return correlate(anchor, neighbors, contract.get("dependencies", {}), window_seconds)
 
     @staticmethod
     def _insert_incident(db: sqlite3.Connection, request: IncidentCreate, timestamp: str) -> str:
@@ -430,13 +439,31 @@ class Store:
     def queued_automatic_incidents(self, app_id: str, *, limit: int = -1) -> list[str]:
         """Find detector events that are still waiting for automatic investigation."""
         with self.connection() as db:
-            return [row[0] for row in db.execute(
+            db.execute("BEGIN")
+            queued = [row[0] for row in db.execute(
                 "SELECT i.id FROM incidents i WHERE i.app_id=? AND i.state='OPEN' AND ("
                 "EXISTS(SELECT 1 FROM ros_fact_tasks t WHERE t.incident_id=i.id AND t.run_id IS NULL) OR "
                 "EXISTS(SELECT 1 FROM runner_events c WHERE c.incident_id=i.id) OR "
                 "EXISTS(SELECT 1 FROM execution_exits e WHERE e.incident_id=i.id)) ORDER BY i.rowid LIMIT ?",
                 (app_id, limit),
             )]
+
+            # When a downstream ROS alarm reached the queue first, give a pending
+            # direct publisher one turn. Do not delay the queue waiting for new facts.
+            if queued and limit == 1 and db.execute(
+                "SELECT 1 FROM incident_signals WHERE incident_id=? AND kind IN "
+                "('topic_silent','topic_startup_timeout')", (queued[0],),
+            ).fetchone():
+                view = self.relations_in_transaction(db, queued[0])
+                for row in view["relations"]:
+                    if (row["direction"] == "upstream" and len(row["path"]) == 2
+                            and row["kind"] in ("topic_silent", "topic_startup_timeout")
+                            and row["state"] == "OPEN" and db.execute(
+                                "SELECT 1 FROM ros_fact_tasks WHERE incident_id=? AND run_id IS NULL",
+                                (row["incident_id"],),
+                            ).fetchone()):
+                        return [row["incident_id"]]
+            return queued
 
     def register_service(self, request: ServiceRegistration, observation: ServiceObservation) -> dict:
         """
