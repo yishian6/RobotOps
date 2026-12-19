@@ -86,6 +86,35 @@ uv run robotops run --restart-on-exit --verify-topic /camera/image_raw \
 
 [运行配置](config/robotops.toml) · [调查 Skill](config/skills) · [知识库](config/knowledge)
 
+## 跨模块故障关联
+
+查询某次异常前后有哪些上下游组件也报了故障。例如规划器先报警，相机几秒后才达到静默阈值，仍可以沿依赖图找到相机。启动 `uv run robotops serve` 后，在 Linux 终端用一个新应用试验，无需 ROS 或模型密钥。
+
+```bash
+base=http://127.0.0.1:8000
+curl -fsS "$base/applications" -H 'Content-Type: application/json' -d '{
+  "app_id":"line_demo",
+  "components":["camera","vision","planner","audio"],
+  "dependencies":{"vision":["camera"],"planner":["vision"]},
+  "topic_publishers":{"/camera/image_raw":"camera"},
+  "devices":{"video":"/dev/video0"},
+  "device_owners":{"video":"camera"}
+}'
+id=$(curl -fsS "$base/incidents" -H 'Content-Type: application/json' \
+  -d '{"app_id":"line_demo","component":"planner","symptom":"规划输入超时"}' \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+curl -fsS "$base/incidents" -H 'Content-Type: application/json' \
+  -d '{"app_id":"line_demo","component":"camera","symptom":"相机无输出"}'
+curl -fsS "$base/incidents/$id/relations?window_seconds=30" | python3 -m json.tool
+```
+
+返回的 `upstream_candidates` 包含 camera，`relations[].path` 为 camera → vision → planner。路径表示契约声明的依赖，不能证明中间节点已故障。每条关系保留事件 ID、类型、状态和相对观测时间 `delta_ms`，正值表示比查询事件晚。候选按名称排序，不代表根因概率。
+
+- 只查同一应用、双向时间窗内不同组件之间的直接或传递依赖，默认前后各 30 秒，可设 1–300 秒。相邻但无依赖的 audio 不会入选。已解决的历史事件也会标明状态。
+- 手工事件可传 `component`。ROS 用 `topic_publishers` 映射发布组件，按采集时间比较，回放时间不参与。设备断连用 `device_owners` 映射。Runner 异常退出仅在进程名与组件名完全一致时归属。手工和 Runner 事件使用平台记录时刻。
+- 两侧都有 Runner 实例 ID 时排除不同实例。缺少实例 ID 的事件只能按应用、时间和拓扑筛选。旧事件不回填，缺少映射返回 `unmapped_incident`。各采集时钟应保持一致。
+- 查询只提供排查线索，原始事件、调查次数、动作权限和验收状态不变。
+
 ## 本地验证
 
 ```bash

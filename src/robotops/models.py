@@ -99,6 +99,8 @@ class ApplicationContract(Model):
     # 依赖方向为“组件 -> 它需要的上游组件”；未列依赖的组件按无上游处理。
     components: list[Identifier]
     dependencies: dict[Identifier, list[Identifier]] = Field(default_factory=dict)
+    topic_publishers: dict[RosTopic, Identifier] = Field(default_factory=dict)
+    device_owners: dict[Identifier, Identifier] = Field(default_factory=dict)
     health: HealthContract = Field(default_factory=HealthContract)
     progress_file: str | None = Field(default=None, max_length=4096, pattern=r"^/")
     devices: dict[Identifier, str] = Field(default_factory=dict, max_length=20)
@@ -119,6 +121,10 @@ class ApplicationContract(Model):
             raise ValueError("Components must be nonempty and unique")
         # 先保证所有依赖均在契约内且每组不重复，后面的图遍历才有明确的节点范围。
         known = set(self.components)
+        if not set(self.device_owners) <= self.devices.keys():
+            raise ValueError("Device owners must reference registered devices")
+        if not (set(self.topic_publishers.values()) | set(self.device_owners.values())) <= known:
+            raise ValueError("Topic publishers and device owners must be declared components")
         if self.progress_file and "\0" in self.progress_file:
             raise ValueError("Progress path cannot contain NUL")
         if any(not path.startswith("/dev/") or ".." in path.split("/") or "\0" in path
@@ -192,6 +198,7 @@ class IncidentCreate(Model):
     # 症状文本是调查输入，不能直接用作已确认根因或恢复成功的依据。
     symptom: str = Field(min_length=1, max_length=2000)
     source: Literal["manual", "detector"] = "manual"
+    component: Identifier | None = None
 
 
 class ServiceRegistration(Model):

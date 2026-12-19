@@ -276,6 +276,11 @@ def create_app(
         """
         return store.incident(incident_id)
 
+    @app.get("/incidents/{incident_id}/relations")
+    def incident_relations(incident_id: str, window_seconds: int = Query(30, ge=1, le=300)):
+        """查询时间相近、具有上下游依赖的事件。仅供排查，不认定因果或授权动作。"""
+        return store.incident_relations(incident_id, window_seconds)
+
     @app.get("/incidents/{incident_id}/logs")
     def incident_logs(incident_id: str, limit: int = Query(default=30, ge=1, le=200)):
         """

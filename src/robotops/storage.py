@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
+from .correlation import correlate
 from .evidence_cache import RedisEvidencePageCache
 from .models import (
     ApplicationContract,
@@ -92,6 +93,12 @@ class Store:
                     symptom TEXT NOT NULL, source TEXT NOT NULL,
                     state TEXT NOT NULL, created_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS incident_signals (
+                    incident_id TEXT PRIMARY KEY REFERENCES incidents(id) ON DELETE CASCADE,
+                    app_id TEXT NOT NULL, component TEXT NOT NULL, observed_at_ms INTEGER NOT NULL,
+                    kind TEXT NOT NULL, execution_id TEXT
+                );
+                CREATE INDEX IF NOT EXISTS signals_by_time ON incident_signals(app_id, observed_at_ms);
                 CREATE TABLE IF NOT EXISTS runs (
                     id TEXT PRIMARY KEY, incident_id TEXT NOT NULL REFERENCES incidents,
                     model TEXT NOT NULL, state TEXT NOT NULL, started_at TEXT NOT NULL,
@@ -281,10 +288,62 @@ class Store:
             Returns:
                 dict: 新建事件的 ID、症状、来源、时间及 OPEN 状态。
         """
-        self.contract(request.app_id)
+        contract = self.contract(request.app_id)
+        if request.component and request.component not in contract["components"]:
+            raise ValueError("Incident component must belong to this application")
         with self.connection() as db:
-            incident_id = self._insert_incident(db, request, utc_now())
+            now = utc_now()
+            incident_id = self._insert_incident(db, request, now)
+            if request.component:
+                self._signal(db, incident_id, request.component, "reported", now)
         return self.incident(incident_id)
+
+    @staticmethod
+    def _signal(db, incident_id, component, kind, observed, execution_id=None):
+        if component is None:
+            return
+        ms = observed if isinstance(observed, int) else int(datetime.fromisoformat(observed).timestamp() * 1000)
+        db.execute(
+            "INSERT INTO incident_signals (incident_id, app_id, component, observed_at_ms, kind, execution_id) "
+            "SELECT id, app_id, ?, ?, ?, ? FROM incidents WHERE id=?",
+            (component, ms, kind, execution_id, incident_id),
+        )
+
+    @staticmethod
+    def _incident_contract(db, incident_id):
+        row = db.execute(
+            "SELECT a.contract FROM applications a JOIN incidents i ON a.app_id=i.app_id WHERE i.id=?",
+            (incident_id,),
+        ).fetchone()
+        if row is None:
+            raise KeyError("Incident not found")
+        return json.loads(row[0])
+
+    def incident_relations(self, incident_id: str, window_seconds: int = 30):
+        if type(window_seconds) is not int or not 1 <= window_seconds <= 300:
+            raise ValueError("Window must be 1 to 300 seconds")
+        with self.connection() as db:
+            db.execute("BEGIN")
+            contract = self._incident_contract(db, incident_id)
+            anchor = db.execute(
+                "SELECT * FROM incident_signals WHERE incident_id=?", (incident_id,),
+            ).fetchone()
+            if anchor is None:
+                return {"incident_id": incident_id, "component": None, "observed_at_ms": None,
+                        "window_seconds": window_seconds, "upstream_candidates": [], "relations": [],
+                        "reason": "unmapped_incident"}
+            center = anchor["observed_at_ms"]
+            radius = window_seconds * 1000
+            neighbors = db.execute(
+                """SELECT s.incident_id, s.component, s.observed_at_ms, s.kind, i.state
+                   FROM incident_signals s JOIN incidents i ON i.id=s.incident_id
+                   WHERE s.app_id=? AND s.observed_at_ms BETWEEN ? AND ? AND s.component!=?
+                   AND (? IS NULL OR s.execution_id IS NULL OR s.execution_id=?)
+                   ORDER BY s.observed_at_ms, s.incident_id""",
+                (anchor["app_id"], center-radius, center+radius, anchor["component"],
+                 anchor["execution_id"], anchor["execution_id"]),
+            )
+            return correlate(anchor, neighbors, contract.get("dependencies", {}), window_seconds)
 
     @staticmethod
     def _insert_incident(db: sqlite3.Connection, request: IncidentCreate, timestamp: str) -> str:
@@ -323,6 +382,9 @@ class Store:
                 symptom = f"ROS 1 Topic {topic} had no messages for {elapsed} ms"
             request = IncidentCreate(app_id=app_id, source="detector", symptom=symptom)
             incident_id = self._insert_incident(db, request, utc_now())
+            publishers = self._incident_contract(db, incident_id).get("topic_publishers", {})
+            if topic in publishers:
+                self._signal(db, incident_id, publishers[topic], fact["kind"], fact["observed_at_ms"])
             db.execute(
                 "INSERT INTO ros_fact_tasks (source_id, sequence, incident_id, fact) "
                 "VALUES (?, ?, ?, ?)",
@@ -631,16 +693,19 @@ class Store:
                        SELECT 1 FROM execution_exits e WHERE e.incident_id=r.incident_id
                    ) ORDER BY r.rowid DESC LIMIT 1""", (execution_id, log_end),
             ).fetchone()
+            now = utc_now()
             symptom = f"进程 {process_name[:512]} 意外退出（{exit_code}）"
             if pending:
                 incident_id = pending["incident_id"]
                 db.execute("UPDATE incidents SET symptom=symptom || ? WHERE id=?", ("，" + symptom, incident_id))
             else:
-                incident_id = self._runner_incident(db, execution_id, symptom, utc_now())
+                incident_id = self._runner_incident(db, execution_id, symptom, now)
             db.execute(
                 "INSERT INTO execution_exits VALUES (?, ?, ?, ?, ?)",
                 (incident_id, execution_id, process_name, exit_code, log_end),
             )
+            if process_name in self._incident_contract(db, incident_id)["components"]:
+                self._signal(db, incident_id, process_name, "execution_exit", now, execution_id)
         return incident_id
 
     def _runner_incident(self, db, execution_id, symptom, now):
@@ -685,6 +750,9 @@ class Store:
         with self.connection() as db:
             now = utc_now()
             incident_id = self._runner_incident(db, execution_id, observation["symptom"], now)
+            if observation.get("kind") == "device_lost":
+                owners = self._incident_contract(db, incident_id).get("device_owners", {})
+                self._signal(db, incident_id, owners.get(observation.get("device")), "device_lost", now, execution_id)
             db.execute(
                 """INSERT INTO runner_events
                    (incident_id, execution_id, log_offset, latest_offset, latest_at, observation)
@@ -773,6 +841,9 @@ class Store:
             row = db.execute("SELECT * FROM incidents WHERE id=?", (incident_id,)).fetchone()
             if row is None:
                 raise KeyError("Incident not found")
+            signal = db.execute(
+                "SELECT component FROM incident_signals WHERE incident_id=?", (incident_id,),
+            ).fetchone()
             action_receipt = db.execute(
                 "SELECT run_id, action, state, detail, updated_at FROM action_receipts WHERE incident_id=?",
                 (incident_id,),
@@ -816,6 +887,8 @@ class Store:
                 "LEFT JOIN runs r ON r.id=t.run_id WHERE t.incident_id=?", (incident_id,),
             ).fetchone()
         result = dict(row)
+        if signal is not None:
+            result["component"] = signal["component"]
         if action_receipt is not None:
             result["action_receipt"] = dict(action_receipt)
         if exit_record is not None:
