@@ -160,12 +160,13 @@ class Store:
                     execution_id TEXT NOT NULL REFERENCES executions,
                     process_name TEXT NOT NULL, exit_code INTEGER NOT NULL, log_end INTEGER NOT NULL
                 );
-                CREATE TABLE IF NOT EXISTS console_events (
+                CREATE TABLE IF NOT EXISTS runner_events (
                     incident_id TEXT PRIMARY KEY REFERENCES incidents,
                     execution_id TEXT NOT NULL REFERENCES executions,
-                    pattern TEXT NOT NULL, log_offset INTEGER NOT NULL,
-                    UNIQUE(execution_id, pattern)
+                    pattern TEXT, log_offset INTEGER NOT NULL, latest_offset INTEGER NOT NULL,
+                    occurrences INTEGER NOT NULL DEFAULT 1, latest_at TEXT NOT NULL, observation TEXT
                 );
+                CREATE INDEX IF NOT EXISTS runner_by_execution ON runner_events(execution_id, pattern);
                 CREATE TABLE IF NOT EXISTS launch_restarts (
                     incident_id TEXT PRIMARY KEY REFERENCES execution_exits,
                     execution_id TEXT NOT NULL UNIQUE REFERENCES executions,
@@ -183,6 +184,16 @@ class Store:
                     state TEXT NOT NULL, detail TEXT NOT NULL, updated_at TEXT NOT NULL
                 );
             """)
+            # 0.5 的 UNIQUE(execution_id, pattern) 会阻止同一进程恢复后再次告警。
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='console_events'").fetchone():
+                db.execute(
+                    """INSERT INTO runner_events
+                       (incident_id, execution_id, pattern, log_offset, latest_offset, latest_at)
+                       SELECT c.incident_id, c.execution_id, c.pattern, c.log_offset, c.log_offset, i.created_at
+                       FROM console_events c JOIN incidents i ON i.id=c.incident_id"""
+                )
+                db.execute("DROP TABLE console_events")
+
             if not any(col["name"] == "topic_acceptance" for col in db.execute("PRAGMA table_info(launch_restarts)")):
                 db.execute("ALTER TABLE launch_restarts ADD COLUMN topic_acceptance TEXT")
 
@@ -340,7 +351,7 @@ class Store:
                 "SELECT r.id, r.incident_id FROM runs r JOIN incidents i ON i.id=r.incident_id "
                 "WHERE i.app_id=? AND r.state='RUNNING' AND ("
                 "EXISTS(SELECT 1 FROM ros_fact_tasks t WHERE t.run_id=r.id) OR "
-                "EXISTS(SELECT 1 FROM console_events c WHERE c.incident_id=i.id) OR "
+                "EXISTS(SELECT 1 FROM runner_events c WHERE c.incident_id=i.id) OR "
                 "EXISTS(SELECT 1 FROM execution_exits e WHERE e.incident_id=i.id))",
                 (app_id,),
             ).fetchall()
@@ -360,7 +371,7 @@ class Store:
             return [row[0] for row in db.execute(
                 "SELECT i.id FROM incidents i WHERE i.app_id=? AND i.state='OPEN' AND ("
                 "EXISTS(SELECT 1 FROM ros_fact_tasks t WHERE t.incident_id=i.id AND t.run_id IS NULL) OR "
-                "EXISTS(SELECT 1 FROM console_events c WHERE c.incident_id=i.id) OR "
+                "EXISTS(SELECT 1 FROM runner_events c WHERE c.incident_id=i.id) OR "
                 "EXISTS(SELECT 1 FROM execution_exits e WHERE e.incident_id=i.id)) ORDER BY i.rowid LIMIT ?",
                 (app_id, limit),
             )]
@@ -611,61 +622,76 @@ class Store:
                 str: 可用于查询故障和日志的事件编号。
         """
         with self.connection() as db:
-            app = db.execute("SELECT app_id FROM executions WHERE id=?", (execution_id,)).fetchone()
-            if app is None:
-                raise KeyError("Execution not found")
-            incident_id = self._insert_incident(
-                db, IncidentCreate(
-                    app_id=app["app_id"], symptom=f"进程 {process_name[:512]} 意外退出（{exit_code}）",
-                    source="detector",
-                ), utc_now(),
-            )
-            # 日志仍可随着其他节点继续运行增长，固定位置保证后续查询读到的是故障当时的窗口。
+            db.execute("BEGIN IMMEDIATE")
+            # 只关联同实例、同一日志末尾、仍未领取的控制台故障。已开始的调查保持输入不变。
+            pending = db.execute(
+                """SELECT r.incident_id FROM runner_events r JOIN incidents i ON i.id=r.incident_id
+                   WHERE r.execution_id=? AND r.latest_offset=? AND r.pattern IS NOT NULL
+                   AND i.state='OPEN' AND NOT EXISTS (
+                       SELECT 1 FROM execution_exits e WHERE e.incident_id=r.incident_id
+                   ) ORDER BY r.rowid DESC LIMIT 1""", (execution_id, log_end),
+            ).fetchone()
+            symptom = f"进程 {process_name[:512]} 意外退出（{exit_code}）"
+            if pending:
+                incident_id = pending["incident_id"]
+                db.execute("UPDATE incidents SET symptom=symptom || ? WHERE id=?", ("，" + symptom, incident_id))
+            else:
+                incident_id = self._runner_incident(db, execution_id, symptom, utc_now())
             db.execute(
                 "INSERT INTO execution_exits VALUES (?, ?, ?, ?, ?)",
                 (incident_id, execution_id, process_name, exit_code, log_end),
             )
         return incident_id
 
-    def record_console_error(self, execution_id: str, pattern: str, log_offset: int) -> str:
-        """
-            为一次执行中的控制台错误创建事件，并记录日志位置。
+    def _runner_incident(self, db, execution_id, symptom, now):
+        app = db.execute("SELECT app_id FROM executions WHERE id=?", (execution_id,)).fetchone()
+        if app is None:
+            raise KeyError("Execution not found")
+        return self._insert_incident(
+            db, IncidentCreate(app_id=app["app_id"], symptom=symptom, source="detector"), now,
+        )
 
-            同一执行实例内同一规则只保留一条事件；进程重启后执行实例不同，
-            可以重新建事件。重复调用返回已有事件，不重复插入。
-
-            Args:
-                execution_id: 本次执行的唯一编号。
-                pattern: 操作员配置的字面量规则。
-                log_offset: 命中的日志片段在文件中的结束字节位置。
-
-            Returns:
-                str: 新事件或已有事件的编号。
-        """
+    def record_console_error(
+        self, execution_id: str, pattern: str, log_offset: int, *, count: int = 1, latest: int | None = None,
+    ) -> str:
+        """保留首次命中的日志窗口，活动期间按批更新次数和最后位置。"""
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            app = db.execute("SELECT app_id FROM executions WHERE id=?", (execution_id,)).fetchone()
-            if app is None:
-                raise KeyError("Execution not found")
+            now = utc_now()
+            end = log_offset if latest is None else latest
             existing = db.execute(
-                "SELECT incident_id FROM console_events WHERE execution_id=? AND pattern=?",
+                """SELECT r.incident_id, i.state FROM runner_events r JOIN incidents i ON i.id=r.incident_id
+                   WHERE r.execution_id=? AND r.pattern=? ORDER BY r.rowid DESC LIMIT 1""",
                 (execution_id, pattern),
             ).fetchone()
-            if existing is not None:
+            if existing and existing["state"] != "RESOLVED":
+                db.execute(
+                    """UPDATE runner_events SET occurrences=occurrences+?, latest_at=?,
+                       latest_offset=max(latest_offset, ?) WHERE incident_id=?""",
+                    (count, now, end, existing["incident_id"]),
+                )
                 return existing["incident_id"]
-            incident_id = self._insert_incident(
-                db, IncidentCreate(
-                    app_id=app["app_id"],
-                    symptom=f"控制台出现错误：{pattern[:200]}",
-                    source="detector",
-                ), utc_now(),
-            )
+            incident_id = self._runner_incident(db, execution_id, f"控制台出现错误：{pattern[:200]}", now)
             db.execute(
-                "INSERT INTO console_events (incident_id, execution_id, pattern, log_offset) "
-                "VALUES (?, ?, ?, ?)",
-                (incident_id, execution_id, pattern, log_offset),
+                """INSERT INTO runner_events
+                   (incident_id, execution_id, pattern, log_offset, latest_offset, occurrences, latest_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (incident_id, execution_id, pattern, log_offset, end, count, now),
             )
-        return incident_id
+            return incident_id
+
+    def record_runtime_event(self, execution_id: str, offset: int, observation: dict) -> str:
+        """记录一次设备断连或业务进度停滞，原始输出继续保存在执行日志。"""
+        with self.connection() as db:
+            now = utc_now()
+            incident_id = self._runner_incident(db, execution_id, observation["symptom"], now)
+            db.execute(
+                """INSERT INTO runner_events
+                   (incident_id, execution_id, log_offset, latest_offset, latest_at, observation)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (incident_id, execution_id, offset, offset, now, json.dumps(observation, ensure_ascii=False)),
+            )
+            return incident_id
 
     def execution_logs(
         self, incident_id: str, keyword: str = "", limit: int = 30, since: datetime | None = None,
@@ -691,7 +717,7 @@ class Store:
                 "c.pattern AS pattern "
                 "FROM incidents i "
                 "LEFT JOIN execution_exits e ON e.incident_id=i.id "
-                "LEFT JOIN console_events c ON c.incident_id=i.id "
+                "LEFT JOIN runner_events c ON c.incident_id=i.id "
                 "WHERE i.id=?",
                 (incident_id,),
             ).fetchone()
@@ -768,7 +794,8 @@ class Store:
                 "FROM execution_exits WHERE incident_id=?", (incident_id,),
             ).fetchone()
             console_event = db.execute(
-                "SELECT execution_id, pattern, log_offset FROM console_events WHERE incident_id=?",
+                "SELECT execution_id, pattern, log_offset, occurrences, latest_at, latest_offset, observation "
+                "FROM runner_events WHERE incident_id=?",
                 (incident_id,),
             ).fetchone()
             execution_run = None
@@ -803,7 +830,13 @@ class Store:
         if execution_exit is not None:
             result["execution_exit"] = dict(execution_exit)
         if console_event is not None:
-            result["console_event"] = dict(console_event)
+            if console_event["observation"]:
+                result["runtime_event"] = {
+                    **json.loads(console_event["observation"]),
+                    "execution_id": console_event["execution_id"], "log_offset": console_event["log_offset"],
+                }
+            else:
+                result["console_event"] = {k: v for k, v in dict(console_event).items() if k != "observation"}
         if launch_restart is not None:
             restart = dict(launch_restart)
             acceptance = restart.pop("topic_acceptance")
@@ -867,7 +900,7 @@ class Store:
                 )
                 if claimed.rowcount != 1 and not db.execute(
                     "SELECT 1 FROM incidents i WHERE i.id=? AND i.state='OPEN' AND ("
-                    "EXISTS(SELECT 1 FROM console_events c WHERE c.incident_id=i.id) OR "
+                    "EXISTS(SELECT 1 FROM runner_events c WHERE c.incident_id=i.id) OR "
                     "EXISTS(SELECT 1 FROM execution_exits e WHERE e.incident_id=i.id))", (incident_id,),
                 ).fetchone():
                     raise ConflictError("Automatic investigation task already claimed or missing")
@@ -975,7 +1008,7 @@ class Store:
         evidence_id = f"ev-{uuid4().hex}"
         # 拒绝非有限值，避免把 NaN/Infinity 当成正常观测或写出难以跨实现重放的证据。
         body = json.dumps(raw, ensure_ascii=False, allow_nan=False).encode()
-        inline = write_file and tool in {"inspect_devices", "inspect_process", "query_metrics", "inspect_ros_topic", "inspect_execution", "pipeline_recovery"}
+        inline = write_file and tool in {"check_health", "inspect_devices", "inspect_process", "query_metrics", "inspect_ros_topic", "inspect_execution", "pipeline_recovery"}
         if write_file and not inline:
             path = self.root / "evidence" / f"{evidence_id}.json"
             # 先保存正文，再发布可以回读的证据索引。

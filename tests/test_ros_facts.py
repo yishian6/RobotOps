@@ -321,7 +321,7 @@ def test_fallback_report_cites_trigger_observation(
     monkeypatch.setattr("robotops.agent.workflow.has_knowledge_pages", lambda: False)
     if has_cases:
         CaseLibrary(store).add(CaseCreate(
-            app_id="camera", app_version="1", components=["camera"], title="Topic silence",
+            app_id="camera", app_version="1", components=["camera"], title="Topic silence", fault_kind="topic_silent",
             symptoms="No output", root_cause="Fixture publisher stopped", resolution="Inspect publisher",
             source_uri="fixture:case", verified_at=datetime.now(timezone.utc),
         ))

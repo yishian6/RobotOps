@@ -48,6 +48,23 @@ class InvestigationState(TypedDict):
     report: dict | None
 
 
+def _visible_observations(messages: list[dict]) -> set[str]:
+    """只复用此次请求中完整展示的现场数据，不拦截字段、分页和归档回读。"""
+    calls = {
+        call["id"] for message in messages for call in message.get("tool_calls", ())
+        if call["function"]["name"] in {"inspect_execution", "inspect_devices", "check_health", "read_knowledge"}
+    }
+    visible = set()
+    for message in messages:
+        if message["role"] != "tool" or message.get("tool_call_id") not in calls:
+            continue
+        result = json.loads(message["content"])
+        if (result.get("status") == "ok" and result.get("data") and not result.get("view")
+                and result.get("evidence_id")):
+            visible.add(result["evidence_id"])
+    return visible
+
+
 def _remaining_time(deadline: float | None) -> float | None:
     if deadline is None:
         return None
@@ -132,6 +149,7 @@ class InvestigationGraph:
         final_tool: str,
         deadline: float | None = None,
         initial_evidence_ids: tuple[str, ...] = (),
+        report_ready: Callable[[dict], bool] | None = None,
     ) -> dict:
         """运行一个 Agent，直到提交报告或子调查发现。"""
         invalid_submissions = set()
@@ -145,6 +163,8 @@ class InvestigationGraph:
         closing = None
         corrected = False
         can_correct = False
+        ready = False
+        visible = set()
 
         def fallback_report(reason):
             if is_branch:
@@ -180,6 +200,8 @@ class InvestigationGraph:
             closing = "context_window" if retry_limit is not None else recovery.failed_tool
             if not accepted:
                 closing = "context_window" if retry_limit is not None else "model_call_budget"
+            elif closing is None and ready:
+                closing = "health_verified"
             elif closing is None and len(tools) == 1:
                 closing = "no_available_observations"
             elif closing is None and recovery.stalled_rounds >= MAX_STALLED_ROUNDS:
@@ -187,7 +209,7 @@ class InvestigationGraph:
             elif closing is None and budget["remaining"] == budget["reserved_for_parent_report"]:
                 closing = "model_call_budget"
             can_correct = (
-                closing == "no_progress" and not corrected
+                closing in {"no_progress", "health_verified"} and not corrected
                 and budget["remaining"] > budget["reserved_for_parent_report"]
             )
             audit = {"model_budget": budget, "stalled_tool_batches": recovery.stalled_rounds}
@@ -239,7 +261,7 @@ class InvestigationGraph:
             return outgoing, available, window_audit["after_estimated_tokens"]
 
         def call_model(state: InvestigationState) -> InvestigationState:
-            nonlocal prefix_tokens
+            nonlocal prefix_tokens, visible
             history = state["messages"]
             request = prepare_request(state, None)
             if request is None:
@@ -270,6 +292,8 @@ class InvestigationGraph:
             if message["role"] != "assistant":
                 raise ModelError("Invalid model message")
             calls = message.get("tool_calls") or []
+            if any(call["function"]["name"] == "read_evidence" for call in calls):
+                visible = _visible_observations(outgoing)
             ids = {call["id"] for call in calls}
             past_ids = {call["id"] for item in history for call in item.get("tool_calls", [])}
             if len(ids) != len(calls) or ids & past_ids:
@@ -292,7 +316,8 @@ class InvestigationGraph:
             return {"messages": [*history, message], "report": report}
 
         def run_tools(state: InvestigationState) -> InvestigationState:
-            nonlocal corrected
+            nonlocal corrected, ready
+            batch = {}
             history = list(state["messages"])
             calls = history[-1]["tool_calls"]
             report = None
@@ -325,6 +350,9 @@ class InvestigationGraph:
                         result = {"status": "error", "error": str(exc)}
                     else:
                         result = {"status": "ok"}
+                elif (name == "read_evidence" and set(arguments) == {"evidence_id"}
+                      and isinstance(arguments["evidence_id"], str) and arguments["evidence_id"] in visible):
+                    result = {"status": "skipped", "reason": "原文已在本轮上下文中，直接引用该证据，无需再次读取。"}
                 elif name == "update_working_memory" and not memory_enabled:
                     result = {
                         "status": "error", "error": "Working memory is disabled for this investigation",
@@ -341,6 +369,8 @@ class InvestigationGraph:
                 else:
                     result = compact_model_observation(name, execute(name, arguments))
 
+                if report_ready and not closing:
+                    batch[name] = result.get("data") or {}
                 failed_tool = recovery.failed_tool
                 result = recovery.record(name, result)
                 if not failed_tool and recovery.failed_tool:
@@ -360,6 +390,8 @@ class InvestigationGraph:
                     "tool_call_id": call["id"],
                     "content": json.dumps(result, ensure_ascii=False),
                 })
+            if report_ready and not closing:
+                ready = report_ready(batch)
             recovery.stalled_rounds = 0 if progressed else recovery.stalled_rounds + 1
             if closing is not None and report is None:
                 if can_correct:

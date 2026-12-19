@@ -18,6 +18,7 @@ from .storage import Store
 # Keep the initial tool availability check and actual searches on the same eligibility rules.
 _CASE_APPLICABILITY = """
     c.app_id=? AND c.app_version=?
+    AND (? IS NULL OR json_extract(c.body, '$.fault_kind')=?)
     AND json_extract(c.body, '$.enabled')=1
     AND julianday(json_extract(c.body, '$.verified_at'))<=julianday(?, 'unixepoch')
     AND (json_extract(c.body, '$.valid_until') IS NULL OR
@@ -27,9 +28,9 @@ _CASE_APPLICABILITY = """
 """
 
 
-def _applicability_parameters(contract: dict) -> tuple:
+def _applicability_parameters(contract: dict, fault_kind: str | None) -> tuple:
     now = datetime.now(timezone.utc).timestamp()
-    return contract["app_id"], contract["version"], now, now, json.dumps(contract["components"])
+    return contract["app_id"], contract["version"], fault_kind, fault_kind, now, now, json.dumps(contract["components"])
 
 
 def search_terms(text: str) -> list[str]:
@@ -63,6 +64,7 @@ class CaseCreate(Model):
     # 应用版本精确匹配，避免将旧版处置经验无条件套用到新程序。
     app_version: str = Field(min_length=1, max_length=64)
     components: list[Identifier] = Field(min_length=1)
+    fault_kind: Identifier | None = None
     title: str = Field(min_length=1, max_length=300)
     symptoms: str = Field(min_length=1, max_length=4000)
     root_cause: str = Field(min_length=1, max_length=4000)
@@ -173,12 +175,12 @@ class CaseLibrary:
             )
         return body
 
-    def has_applicable_cases(self, contract: dict) -> bool:
+    def has_applicable_cases(self, contract: dict, fault_kind: str | None = None) -> bool:
         """Check whether any case is eligible before offering keyword search to the model."""
         with self.store.connection() as db:
             return db.execute(
                 f"SELECT 1 FROM cases c WHERE {_CASE_APPLICABILITY} LIMIT 1",
-                _applicability_parameters(contract),
+                _applicability_parameters(contract, fault_kind),
             ).fetchone() is not None
 
     def verify(self, case_id: str, *, valid_days: int = 90):
@@ -206,7 +208,8 @@ class CaseLibrary:
             db.execute("UPDATE cases SET body=? WHERE id=?", (json.dumps(body, ensure_ascii=False), case_id))
         return body
 
-    def search(self, contract: dict, query: str, components: list[str] | None = None, limit=5):
+    def search(self, contract: dict, query: str, components: list[str] | None = None, limit=5,
+               *, fault_kind: str | None = None, deduplicate: bool = False):
         """
             只返回当前契约可用的已验证案例；空查询返回空，不退回全库灌入上下文。
 
@@ -245,6 +248,18 @@ class CaseLibrary:
                 AND (?='[]' OR EXISTS (SELECT 1 FROM json_each(c.body, '$.components') x
                     WHERE x.value IN (SELECT value FROM json_each(?))))
                 ORDER BY bm25(cases_fts), c.id LIMIT ?""",
-                (match, *_applicability_parameters(contract), focus_json, focus_json, limit),
-            ).fetchall()
-        return [json.loads(row[0]) for row in rows]
+                (match, *_applicability_parameters(contract, fault_kind), focus_json, focus_json, -1 if deduplicate else limit),
+            )
+            # 按排名逐条取，重复案例不占用返回名额。管理端仍可查看每条原始记录。
+            results, seen = [], set()
+            for row in rows:
+                case = json.loads(row[0])
+                if deduplicate:
+                    key = tuple("".join(case[k].casefold().split()) for k in ("root_cause", "resolution"))
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                results.append(case)
+                if len(results) == limit:
+                    break
+            return results

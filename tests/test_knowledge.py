@@ -99,6 +99,58 @@ def test_draft_case_is_hidden_until_confirmed(runtime):
     assert body["verified_at"] and body["valid_until"] and body["enabled"] is True
     hits = library.search(contract, "Topic 停发")
     assert [hit["id"] for hit in hits] == [case_id]
-    combined = gateway.execute("read_knowledge", {"query": "Topic", "limit": 3})
+    assert not gateway.execute("read_knowledge", {"query": "Topic"})["data"]["cases"]
+    combined = gateway.execute("read_knowledge", {"query": "Topic", "include_cases": True})
     assert combined["data"]["pages"]
     assert [hit["id"] for hit in combined["data"]["cases"]] == [case_id]
+
+
+def test_knowledge_ranks_matched_guidance_before_generic_title(monkeypatch):
+    monkeypatch.setattr("robotops.knowledge._page_texts", lambda: [
+        ("generic", "# 相机\n检查输入"),
+        ("return", "# 相机重新接入\n- **来源**：仅供追溯\n设备返回 device_returned 先检查业务输出"),
+    ])
+    page, = search_knowledge("相机 device_returned", limit=1)["pages"]
+    assert page["page"] == "return"
+    assert "先检查业务输出" in page["excerpt"]
+    assert not search_knowledge("仅供追溯")["pages"]
+
+
+def test_returned_device_uses_wiki_then_only_matching_unique_cases(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    store.register(ApplicationContract(app_id="camera", components=["camera"]))
+    store.start_execution("camera", "fixture")
+    incident = store.record_runtime_event("fixture", 0, {
+        "kind": "device_returned", "device": "camera", "symptom": "设备重接",
+    })
+    gateway = ToolGateway(store, None, store.start_run(incident, "fixture"))
+    library = CaseLibrary(store)
+    monkeypatch.setattr("robotops.knowledge._page_texts", lambda: [
+        ("exit", "# 相机\n- **适用事件**：execution_exit\n设备打开失败"),
+        ("return", "# 相机\n- **适用事件**：device_returned\n核对设备输出"),
+    ])
+    for reason in ("通道断开", "通道断开", "连接超时", "供电恢复"):
+        result = gateway.execute("draft_case", {
+            "title": "相机设备重接", "symptoms": "采集器未出帧", "root_cause": reason, "resolution": "复核输出",
+        })
+        case = library.verify(result["data"]["case_id"])
+        assert case["fault_kind"] == "device_returned"
+
+    from robotops.retrieval import CaseCreate
+    for kind in ("execution_exit", None):
+        library.add(CaseCreate(
+            app_id="camera", app_version="1", components=["camera"], fault_kind=kind,
+            title="相机设备重接", symptoms="采集器未出帧", root_cause="错误类型", resolution="不应出现",
+            source_uri="fixture:exit", verified_at=case["verified_at"],
+        ))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(CaseLibrary, "search", lambda *a, **kw: pytest.fail("Wiki 命中不应查案例"))
+        result = gateway.execute("read_knowledge", {"query": "相机"})["data"]
+        assert [p["page"] for p in result["pages"]] == ["return"]
+        assert not result["cases"]
+    for query in ({"query": "未出帧"}, {"query": "相机", "include_cases": True, "limit": 10}):
+        cases = gateway.execute("read_knowledge", query)["data"]["cases"]
+        assert len(cases) == len({row["root_cause"] for row in cases}) == 2
+        assert all(row["fault_kind"] == "device_returned" for row in cases)
+    assert gateway.execute("read_knowledge", {"query": "相机", "fault_kind": "execution_exit"})["status"] == "error"

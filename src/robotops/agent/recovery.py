@@ -153,6 +153,8 @@ class InvestigationRecovery:
         """
         if closing_reason == "model_call_budget":
             reason = "调查已达到模型请求上限，收尾轮未提交有效报告。请复核已有观测和待查项。"
+        elif closing_reason == "health_verified":
+            reason = "已获得业务探针读数，但报告未通过校验，未执行动作。"
         elif closing_reason == "no_progress":
             reason = "连续工具批次未获得新线索，调查已用现有证据收尾。请补充现场观测。"
         elif closing_reason == "context_window":

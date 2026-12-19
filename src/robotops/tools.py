@@ -14,13 +14,23 @@ from typing import Annotated
 
 from pydantic import AwareDatetime, Field, TypeAdapter, ValidationError
 
+from .agent.actions import check_health
 from .agent.memory import EvidenceID, MemoryStore, WorkingMemory
 from .evidence_cache import evidence_file_stamp
-from .knowledge import search_knowledge
-from .models import ApplicationContract, Identifier, Model, RosTopic, utc_now
+from .knowledge import incident_kind, search_knowledge
+from .models import (
+    ApplicationContract,
+    Identifier,
+    Model,
+    RecoveryAction,
+    RosTopic,
+    get_runner_event,
+    utc_now,
+)
 from .observations import (
     ObservationSource,
     ObservationUnavailable,
+    inspect_progress,
     log_rows_key,
     process_info,
     window_diagnostic_fields,
@@ -239,10 +249,15 @@ def _log_page(
     }
 
 
+class HealthArgs(Model):
+    action: Identifier
+
+
 class KnowledgeArgs(Model):
     """知识页检索：关键词和返回页数，不接受路径或文件名。"""
 
     query: str = Field(min_length=1, max_length=200)
+    include_cases: bool = Field(default=False, strict=True, description="需要对照历史处置时才指定 true")
     limit: int = Field(default=3, ge=1, le=10)
 
 
@@ -269,6 +284,8 @@ class CaseArgs(Model):
 
 # 同一注册表同时生成模型工具定义并约束执行入口，避免“声明允许”和“实际可调”分离。
 TOOL_SPECS = {
+    "check_health": (HealthArgs, "只读检查已授权动作对应的业务输出。healthy 表示通过，unhealthy 表示未通过，"
+                    "unavailable 表示无法判断。不会执行恢复命令。"),
     "inspect_devices": (NoArgs, "检查应用契约登记的设备节点、类型与当前 Worker 用户的访问权限，并尽量列出打开该节点的进程；"
                         "无权限进程不可见，不能证明设备正常工作。"),
     "inspect_ros_topic": (NoArgs, "查询本次故障 Topic 在 ROS Master 上登记的发布者、订阅者和消息类型。"
@@ -313,7 +330,7 @@ TOOL_SPECS = {
     ),
     "read_knowledge": (
         KnowledgeArgs,
-        "同时检索项目知识页和适用的历史案例。只用于产生假设，不能作为已确认原因的现场证据。",
+        "优先查 Wiki，未匹配同类指引时自动查最多两条适用案例。只用于产生假设，不能作为已确认原因的现场证据。",
     ),
     "update_working_memory": (
         WorkingMemory,
@@ -326,7 +343,7 @@ DIRECT_OBSERVATION_TOOLS = {
 }
 # 能"确认"假设的证据工具：必须是真正查了现场的探针。
 # 触发观测（ros1_topic_observation）、退出记录、历史案例和应用契约只能说明现象或方向。
-CONFIRMABLE_OBSERVATION_TOOLS = DIRECT_OBSERVATION_TOOLS | {"inspect_ros_topic"}
+CONFIRMABLE_OBSERVATION_TOOLS = DIRECT_OBSERVATION_TOOLS | {"inspect_ros_topic", "check_health"}
 # 知识页和案例一样只产假设；不要在报告校验里放开，否则模型可以拿它"确认"原因。
 KNOWLEDGE_TOOLS = {"read_knowledge"}
 
@@ -386,7 +403,8 @@ def contract_for_model(contract: dict) -> dict:
     if not contract.get("recovery_actions"):
         return contract
     return {**contract, "recovery_actions": {
-        name: {"description": item["description"], "target": item["target"]}
+        name: {"description": item["description"], "target": item["target"],
+               **({"allow_health_check": True} if item.get("allow_health_check") else {})}
         for name, item in contract["recovery_actions"].items()
     }}
 
@@ -413,6 +431,9 @@ class ToolGateway:
         """
         self.store, self.observer, self.run_id = store, observer, run_id
         self.incident = store.incident(store.run_incident_id(run_id))
+        self.runner_event = get_runner_event(self.incident)
+        self.fault_kind = incident_kind(self.incident)
+        self.health_checks: dict[str, tuple[str, str]] = {}
         self._complete_log_scan: dict | None = None
 
     def execute(self, name: str, arguments: dict, *, visible_evidence: set[str] | None = None):
@@ -486,6 +507,14 @@ class ToolGateway:
         try:
             if name == "get_application_contract":
                 data = contract_for_model(self.store.contract(self.incident["app_id"]))
+            elif name == "check_health":
+                contract = self.store.contract(self.incident["app_id"])
+                item = contract.get("recovery_actions", {}).get(args.action)
+                if not item or not item.get("allow_health_check"):
+                    raise ObservationUnavailable("该动作未开放业务探测")
+                spec = RecoveryAction.model_validate(item)
+                data = {"action": args.action, "component": spec.target,
+                        "health": "healthy" if check_health(spec) else "unhealthy"}
             elif name == "inspect_devices":
                 devices = self.store.contract(self.incident["app_id"]).get("devices", {})
                 if not devices:
@@ -493,7 +522,7 @@ class ToolGateway:
                 users = _device_users(devices.values())
                 data = {
                     "source": "device_nodes", "devices": {},
-                    "note": "占用列表只覆盖当前可读的 /proc；无权限进程不可见。",
+                    "note": "权限只代表 Worker，不能排除应用权限问题。占用列表只覆盖可读的 /proc，无权限进程不可见。",
                 }
                 for device_name, path in devices.items():
                     try:
@@ -530,9 +559,7 @@ class ToolGateway:
                     "topic": topic,
                     "registration": run_command(["rostopic", "info", topic]),
                 }
-            elif name == "search_logs" and (
-                "execution_exit" in self.incident or "console_event" in self.incident
-            ):
+            elif name == "search_logs" and self.runner_event:
                 # 事件绑定到具体执行实例；控制台错误和退出共用同一份现场日志。
                 data = self.store.execution_logs(
                     self.incident["id"], args.keyword, args.limit, args.since,
@@ -542,7 +569,7 @@ class ToolGateway:
                 body = CaseLibrary(self.store).add(CaseCreate(
                     app_id=contract["app_id"], app_version=contract["version"],
                     components=list(args.components or contract["components"]),
-                    title=args.title, symptoms=args.symptoms,
+                    fault_kind=self.fault_kind, title=args.title, symptoms=args.symptoms,
                     root_cause=args.root_cause, resolution=args.resolution,
                     source_uri=f"run:{self.run_id}",
                 ))
@@ -551,11 +578,15 @@ class ToolGateway:
                     "note": "草稿不参与检索；人工确认后生效（robotops confirm-case）。",
                 }
             elif name == "read_knowledge":
-                data = search_knowledge(args.query, args.limit)
-                contract = self.store.contract(self.incident["app_id"])
-                data["cases"] = CaseLibrary(self.store).search(contract, args.query, limit=args.limit)
-                if data["cases"] and not data["pages"]:
-                    data["note"] = "知识页无匹配；已返回适用历史案例，不能代替当前现场证据。"
+                data = search_knowledge(args.query, args.limit, fault_kind=self.fault_kind)
+                data["cases"] = []
+                if args.include_cases or not any(page["applicable"] for page in data["pages"]):
+                    contract = self.store.contract(self.incident["app_id"])
+                    data["cases"] = CaseLibrary(self.store).search(
+                        contract, args.query, limit=min(args.limit, 2), fault_kind=self.fault_kind, deduplicate=True,
+                    )
+                    if data["cases"] and not data["pages"]:
+                        data["note"] = "知识页无匹配；已返回适用历史案例，不能代替当前现场证据。"
             elif name == "retrieve_cases":
                 try:
                     contract = self.store.contract(self.incident["app_id"])
@@ -575,7 +606,7 @@ class ToolGateway:
                             contract,
                             args.query,
                             focus,
-                            args.limit,
+                            min(args.limit, 2), fault_kind=self.fault_kind, deduplicate=True,
                         ),
                     }
                 except ValueError as exc:
@@ -590,6 +621,8 @@ class ToolGateway:
             raw = {"status": "unavailable", "observed_at": observed_at, "error": str(exc)}
         # 不可用观测也要保留依据；但证据写入失败不能冒充工具成功，因此不在这里吞掉持久化错误。
         evidence_id = self.store.save_evidence(self.run_id, name, raw)
+        if name == "check_health":
+            self.health_checks[args.action] = (evidence_id, raw.get("data", {}).get("health", "unavailable"))
         reference = {"evidence_id": evidence_id, "raw_uri": f"evidence:{evidence_id}"}
         result = {**raw, **reference}
         if name == "search_logs" and raw["status"] == "ok":
@@ -606,7 +639,7 @@ class ToolGateway:
 
     def _inspect_execution(self, sample_seconds: float) -> dict:
         exit_event = self.incident.get("execution_exit")
-        event = exit_event or self.incident.get("console_event")
+        event = self.runner_event
         if event is None:
             raise ObservationUnavailable("No Runner execution is bound to this event")
         execution_id = event["execution_id"]
@@ -630,6 +663,9 @@ class ToolGateway:
         started = monotonic()
         sleep(sample_seconds)
         after = process_info(identity["pid"])
+        if event.get("kind") == "progress_stalled":
+            path = self.store.contract(self.incident["app_id"])["progress_file"]
+            result["progress"] = inspect_progress(path, event)
         if after.get("start_ticks") != identity["start_ticks"] or not after["alive"]:
             execution = self.store.execution(execution_id)
             execution.pop("identity")

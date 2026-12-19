@@ -152,7 +152,7 @@ def test_console_exit_is_available_to_investigation(tmp_path):
 
 def test_console_scanner_matches_case_and_partial_lines():
     """
-    验证扫描器按行、忽略大小写、跨数据块匹配，并只报告一次。
+    验证扫描器按行、忽略大小写、跨数据块匹配，同一行只报告一次。
 
     Returns:
         None: 分块输入、重复命中与未完成末行均符合预期。
@@ -163,6 +163,7 @@ def test_console_scanner_matches_case_and_partial_lines():
     assert scanner.feed(first, len(first)) == []
     assert scanner.feed(second, len(first + second)) == [
         ("calibration failed", len(first + b"tion FAILED\n")),
+        ("calibration failed", len(first + second)),
     ]
     assert scanner.finish() == []
     assert ConsoleScanner(()).feed(second, len(second)) == []
@@ -213,6 +214,7 @@ def test_console_error_creates_one_incident_with_retrievable_log(tmp_path):
     assert event["source"] == "detector"
     assert event["state"] == "OPEN"
     assert store.incident(incident_id)["console_event"]["pattern"] == "calibration failed"
+    assert store.incident(incident_id)["console_event"]["occurrences"] == 2
     logs = store.execution_logs(incident_id)
     assert logs["pattern"] == "calibration failed"
     assert logs["lines"] == ["normal", "Calibration FAILED"]

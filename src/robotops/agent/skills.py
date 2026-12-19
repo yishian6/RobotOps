@@ -3,13 +3,15 @@
 import hashlib
 from importlib.resources import files
 
+from ..models import get_runner_event
+
 
 def load_incident_skill(incident: dict) -> tuple[str, dict[str, str]] | None:
     """Load a playbook matching the observed event."""
     fact = incident.get("ros_fact")
     if fact and fact.get("kind") in {"topic_silent", "topic_startup_timeout"}:
         name = "ros1-topic-silence"
-    elif "execution_exit" in incident or "console_event" in incident:
+    elif get_runner_event(incident) is not None:
         name = "process-fault"
     else:
         return None

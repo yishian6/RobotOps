@@ -30,10 +30,12 @@ def test_automatic_action_executes_once_and_records_verification(tmp_path, verif
     }))
     store.start_execution("camera", "exec-test")
     (tmp_path / "executions").mkdir(exist_ok=True)
-    (tmp_path / "executions" / "exec-test.log").write_text("device disconnected\n")
+    (tmp_path / "executions" / "exec-test.log").write_text("device disconnected\n\n")
     incident_id = store.record_console_error("exec-test", "disconnected", 20)
 
-    exit_id = store.record_execution_exit("exec-test", "camera", 17, 20)
+    # 退出前又写入了其他内容，保留两条独立事件以覆盖恢复层去重。
+    exit_id = store.record_execution_exit("exec-test", "camera", 17, 21)
+    assert exit_id != incident_id
 
     def complete(messages, tools):
         if messages[-1]["role"] != "tool":
@@ -256,6 +258,7 @@ def test_empty_log_cannot_trigger_action_and_model_can_correct(tmp_path):
 
     def model(messages, tools):
         if messages[-1]["role"] != "tool":
+            assert "search_logs" in {tool["function"]["name"] for tool in tools}
             tool, args = "search_logs", {"keyword": "not-present"}
         else:
             tool = "submit_report"
@@ -278,3 +281,219 @@ def test_empty_log_cannot_trigger_action_and_model_can_correct(tmp_path):
     run = investigate_fact(store, Config(data_dir=tmp_path), incident, model, 5)
     assert run["report"]["summary"] == "缺少有效观测"
     assert not marker.exists() and "action_receipt" not in store.incident(incident)
+
+
+@pytest.mark.parametrize("scenario, expected", [
+    ("lost", "BLOCKED"), ("replaced", "BLOCKED"), ("unknown", "BLOCKED"), ("stale", "BLOCKED"),
+    ("probe_ok", "PASSED"), ("probe_bad", "PASSED"),
+    ("healthy", "PASSED"), ("reconnect", "PASSED"), ("still_bad", "FAILED"),
+])
+def test_device_reconnect_checks_business_before_acting(tmp_path, scenario, expected):
+    from pathlib import Path
+
+    from robotops.observations import process_info
+
+    store = Store(tmp_path)
+    marker = tmp_path / "calls"
+    verify = [sys.executable, "-c", "import os,sys; sys.exit(not os.path.exists(sys.argv[1]))", str(marker)]
+    probe = scenario.startswith("probe_")
+    status = {"probe_ok": 0, "healthy": 0, "unknown": 2, "still_bad": 1}.get(scenario)
+    if status is not None:
+        verify = [sys.executable, "-c", f"raise SystemExit({status})"]
+    store.register(ApplicationContract(
+        app_id="camera", components=["camera"], devices={"video": "/dev/null"},
+        recovery_actions={"reconnect": RecoveryAction(
+            description="测试重连", target="camera", verify=verify, allow_health_check=probe,
+            command=[sys.executable, "-c", "import sys; open(sys.argv[1], 'a').write('x')", str(marker)],
+        )},
+    ))
+    store.start_execution("camera", "sensor")
+    store.bind_execution_process("sensor", {
+        "pid": os.getpid(), "start_ticks": process_info(os.getpid())["start_ticks"],
+        "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+    })
+    (tmp_path / "executions").mkdir(exist_ok=True)
+    (tmp_path / "executions/sensor.log").touch()
+    node = os.stat("/dev/null")
+    incident = store.record_runtime_event("sensor", 0, {
+        "kind": "device_lost" if scenario == "lost" else "device_returned",
+        "device": "video", "path": "/dev/null", "symptom": "测试设备变化",
+        "inode": node.st_ino + (scenario == "replaced"), "rdev": node.st_rdev,
+    })
+
+    if scenario == "stale":
+        store.record_runtime_event("sensor", 0, {
+            "kind": "device_lost", "device": "video", "path": "/dev/null", "symptom": "设备再次断连",
+        })
+
+    def complete(messages, tools):
+        if messages[-1]["role"] != "tool":
+            assert "search_logs" not in {tool["function"]["name"] for tool in tools}
+            calls = [("inspect_devices", {}), ("inspect_execution", {"sample_seconds": 0.1})]
+            if probe:
+                calls.append(("check_health", {"action": "reconnect"}))
+        else:
+            results = [json.loads(m["content"]) for m in messages if m["role"] == "tool"]
+            devices, execution = results[:2]
+            if probe:
+                assert [t["function"]["name"] for t in tools] == ["submit_report"]
+            assert devices["data"]["devices"]["video"]["character_device"]
+            assert execution["data"]["process"]["alive"]
+            calls = [("submit_report", {
+                "status": "proposed", "summary": "复核重连",
+                "hypotheses": [{"cause": "应用进程存活", "assessment": "supported",
+                                "evidence_ids": [execution["evidence_id"]]}],
+                "recommended_action": {"kind": "run_action", "target": "camera", "action": "reconnect",
+                                       "reason": "检查并恢复输出", "evidence_ids": [execution["evidence_id"]]},
+            })]
+            if probe:
+                action = calls[0][1]["recommended_action"]
+                action["evidence_ids"].append(results[2]["evidence_id"])
+                if scenario == "probe_ok":
+                    action.update(kind="none")
+                    del action["target"], action["action"]
+        return {"message": {"role": "assistant", "tool_calls": [
+            {"id": name, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+            for name, args in calls
+        ]}}
+
+    run = investigate_fact(store, Config(data_dir=tmp_path), incident, complete, 4)
+    assert run["state"] == "COMPLETED", run.get("error")
+    execute_action(store, run)
+    detail = store.incident(incident)
+    assert detail["action_receipt"]["state"] == expected
+    assert detail["state"] == ("RESOLVED" if expected == "PASSED" else "NEEDS_HUMAN")
+    assert (marker.read_text() if marker.exists() else "") == ("x" if scenario in {"reconnect", "still_bad", "probe_bad"} else "")
+
+
+@pytest.mark.parametrize("scenario, expected", [
+    ("healthy", "PASSED"), ("degraded", "BLOCKED"), ("recover", "PASSED"),
+    ("resumed", "PASSED"), ("unknown", None),
+])
+def test_agent_checks_business_health_before_recovery(tmp_path, scenario, expected):
+    store = Store(tmp_path)
+    output = tmp_path / "output"
+    called = tmp_path / "called"
+    if scenario in {"healthy", "degraded"}:
+        output.touch()
+    verify = [sys.executable, "-c", "import os,sys; sys.exit(not os.path.exists(sys.argv[1]))", str(output)]
+    if scenario == "unknown":
+        verify = [sys.executable, "-c", "raise SystemExit(2)"]
+    store.register(ApplicationContract(
+        app_id="camera", components=["camera"],
+        recovery_actions={"resume": RecoveryAction(
+            description="恢复业务输出", target="camera", allow_health_check=True,
+            command=["/usr/bin/touch", str(output), str(called)], verify=verify,
+        )},
+    ))
+    store.start_execution("camera", "health")
+    incident = store.record_console_error("health", "ERROR", 0)
+
+    def model(messages, tools):
+        assert str(tmp_path) not in messages[1]["content"]
+        if messages[-1]["role"] != "tool":
+            assert "check_health" in {tool["function"]["name"] for tool in tools}
+            tool, args = "check_health", {"action": "resume"}
+        else:
+            result = json.loads(messages[-1]["content"])
+            ids = [result["evidence_id"]]
+            tool = "submit_report"
+            if scenario == "unknown":
+                assert result["status"] == "unavailable"
+                args = {"status": "needs_human", "summary": "无法复核",
+                        "recommended_action": {"kind": "collect_more_evidence", "reason": "检查探针"}}
+            else:
+                healthy = scenario in {"healthy", "degraded"}
+                assert result["data"]["health"] == ("healthy" if healthy else "unhealthy")
+                if scenario == "resumed":
+                    output.touch()
+                if scenario == "degraded":
+                    output.unlink()
+                args = {"status": "proposed", "summary": "核对业务",
+                        "hypotheses": [{"cause": result["data"]["health"], "assessment": "supported",
+                                        "evidence_ids": ids}],
+                        "recommended_action": {"kind": "none" if healthy else "run_action", "action": "resume",
+                                               "target": "camera", "reason": "按探针结果处置", "evidence_ids": ids}}
+                if scenario == "degraded":
+                    del args["recommended_action"]["action"]
+        return {"message": {"role": "assistant", "tool_calls": [{
+            "id": tool, "type": "function", "function": {"name": tool, "arguments": json.dumps(args)},
+        }]}}
+
+    run = investigate_fact(store, Config(data_dir=tmp_path), incident, model, 4)
+    assert run["state"] == "COMPLETED", run["error"]
+    detail = store.incident(incident)
+    assert detail.get("action_receipt", {}).get("state") == expected
+    assert detail["state"] == ("RESOLVED" if expected == "PASSED" else "NEEDS_HUMAN")
+    assert called.exists() == (scenario == "recover")
+
+
+def test_health_probe_requires_explicit_permission_and_rejects_custom_commands(tmp_path):
+    store = Store(tmp_path)
+    marker = tmp_path / "called"
+    store.register(ApplicationContract(
+        app_id="camera", components=["camera"],
+        recovery_actions={"resume": RecoveryAction(
+            description="test", target="camera", command=["/usr/bin/true"],
+            verify=["/usr/bin/touch", str(marker)],
+        )},
+    ))
+    store.start_execution("camera", "health")
+    incident = store.record_console_error("health", "ERROR", 0)
+    gateway = ToolGateway(store, None, store.start_run(incident, "fixture"))
+    assert gateway.execute("check_health", {"action": "resume"})["status"] == "unavailable"
+    assert gateway.execute("check_health", {"action": "resume", "command": ["other"]})["status"] == "error"
+    assert not marker.exists()
+
+
+def test_health_decision_rejects_stale_probe_and_wrong_target(tmp_path):
+    from robotops.agent.client import ModelError
+    from robotops.agent.workflow import _validate_report
+
+    store = Store(tmp_path)
+    store.start_execution("camera", "sensor")
+    incident = store.record_console_error("sensor", "error", 0)
+    run = store.start_run(incident, "fixture")
+    old = store.save_evidence(run, "check_health", {
+        "status": "ok", "data": {"action": "resume", "component": "camera", "health": "unhealthy"},
+    })
+    report = json.dumps({
+        "status": "proposed", "summary": "异常",
+        "hypotheses": [{"cause": "异常", "assessment": "supported", "evidence_ids": [old]}],
+        "recommended_action": {"kind": "run_action", "action": "resume", "target": "camera",
+                               "reason": "恢复", "evidence_ids": [old]},
+    })
+    for latest in ({}, {"resume": ("new", "healthy")}, {"resume": ("new", "unavailable")},
+                   {"another": (old, "unhealthy")}):
+        with pytest.raises(ModelError, match="最新"):
+            _validate_report(report, store=store, run_id=run, components=["camera"],
+                             visible_evidence=None, required_evidence_id=None, health_actions={"resume"},
+                             recovery_actions={"resume": "camera"}, health_checks=latest)
+
+
+def test_reconnect_requires_complete_live_observations():
+    from robotops.agent.workflow import _reconnect_ready
+
+    batch = {
+        "inspect_devices": {"devices": {"video": {"exists": True}}},
+        "inspect_execution": {"process": {"alive": True}},
+        "check_health": {"health": "healthy"},
+    }
+    assert _reconnect_ready("video", batch)
+    assert not _reconnect_ready("another", batch)
+    for key in batch:
+        assert not _reconnect_ready("video", {**batch, key: {}})
+    assert not _reconnect_ready("video", {**batch, "check_health": {"health": "unavailable"}})
+
+
+def test_only_complete_visible_observations_are_reused():
+    from robotops.agent.graph import _visible_observations
+
+    messages = [{"role": "assistant", "tool_calls": [
+        {"id": "probe", "function": {"name": "check_health"}},
+    ]}]
+    result = {"evidence_id": "ev-health", "status": "ok", "data": {"health": "healthy"}}
+    messages.append({"role": "tool", "tool_call_id": "probe", "content": json.dumps(result)})
+    assert _visible_observations(messages) == {"ev-health"}
+    messages[-1]["content"] = json.dumps({**result, "view": "window_reference"})
+    assert not _visible_observations(messages)

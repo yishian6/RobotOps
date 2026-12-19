@@ -22,6 +22,16 @@ _METRIC_FIELDS = _INSTANCE_FIELDS | {
 } | set(_METRIC_ALIASES.values())
 
 
+def inspect_progress(path: str, event: dict) -> dict:
+    """沿用 Runner 的文件身份和修改时间，旧事件只有修改时间。"""
+    try:
+        info = Path(path).stat()
+    except FileNotFoundError:
+        return {"mtime_ns": None, "updated_since_event": False}
+    changed = info.st_mtime_ns != event["mtime_ns"] or info.st_ino != event.get("inode", info.st_ino)
+    return {"mtime_ns": info.st_mtime_ns, "updated_since_event": changed}
+
+
 def log_rows_key(data: dict) -> str | None:
     return next((key for key in ("rows", "lines", "logs") if isinstance(data.get(key), list)), None)
 

@@ -1,6 +1,6 @@
 {
   "name": "investigation",
   "version": "v2",
-  "sha256": "6fd458026e5e0b6e6cafba1223f80763a5901e6d2a541455222a98e7a4f0c745",
-  "change_note": "支持记录已完成调查步骤，区分回看历史证据与重新观测。"
+  "sha256": "534264a61c8cee5b64ff13f14714478014e6741fb33cb265dcf22bc4675bb6a4",
+  "change_note": "调查优先查询 Wiki，按需补充同类案例，历史经验不能替代本次现场证据。"
 }
