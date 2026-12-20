@@ -83,7 +83,7 @@ def test_ros_fact_is_dispatched_once_with_original_evidence(tmp_path, topic_fact
     assert "如提供 read_knowledge" in system and "retrieve_cases" not in system
     first = ContextSnapshots(store, run["id"]).get(1)
     assert {tool["function"]["name"] for tool in first["tools"]} == {
-        "inspect_ros_topic", "inspect_process", "query_metrics",
+        "run_diagnostic", "inspect_system", "inspect_ros_topic", "inspect_process", "query_metrics",
         "get_recent_config_changes",
         "read_knowledge", "draft_case", "read_evidence", "update_working_memory", "submit_report",
     }
@@ -333,7 +333,7 @@ def test_fallback_report_cites_trigger_observation(
         if [tool["function"]["name"] for tool in tools] == ["submit_report"]:
             raise ModelError("Model could not finish the report")
         expected = {
-            "inspect_ros_topic", "inspect_process", "query_metrics",
+            "run_diagnostic", "inspect_system", "inspect_ros_topic", "inspect_process", "query_metrics",
             "get_recent_config_changes",
             "draft_case", "read_evidence", "update_working_memory", "submit_report",
         }

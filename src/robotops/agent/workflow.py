@@ -12,6 +12,7 @@ from ..config import ContextWindow
 from ..knowledge import has_knowledge_pages
 from ..models import DiagnosticReport, get_runner_event
 from ..observations import ObservationSource, log_rows_key
+from ..diagnostics import read_root
 from ..probes import RosProbeObserver, log_roots, probe_observer
 from ..retrieval import CaseLibrary
 from ..storage import Store
@@ -125,6 +126,8 @@ def _usable_observation(entry: dict, target: str | None = None) -> bool:
     if raw.get("status") != "ok" or not isinstance(data, dict) or not data:
         return False
     if target and data.get("component") not in (None, target):
+        return False
+    if tool == "inspect_ros_topic" and "topics" in data:
         return False
     if tool == "check_health":
         return target is None and data.get("health") in {"healthy", "unhealthy"}
@@ -432,6 +435,8 @@ def investigate(
 
         # 初始任务已经携带契约。保留显式 v1 基线用于既有的对照运行。
         omitted = set()
+        if not read_root(incident["app_id"]):
+            omitted.add("inspect_files")
         if prompt.version != "investigation/v1":
             omitted.add("get_application_contract")
         if not health_actions:
@@ -461,7 +466,7 @@ def investigate(
             for tool in tools:
                 function = tool["function"]
                 if function["name"] == "query_metrics":
-                    function["description"] = "采样故障输出 Topic 的消息到达速率。无有效采样时速率未知。"
+                    function["description"] = "默认采样故障 Topic 及直接上游。传 topic 单独采样契约 topic_publishers 中的通道。无有效采样时速率未知。"
                 if function["name"] == "inspect_process":
                     function["description"] = (
                         "查 ROS 节点：不传 node 列出登记节点；传 node 用 rosnode info "

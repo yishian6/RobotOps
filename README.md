@@ -78,6 +78,28 @@ uv run robotops run --restart-on-exit --verify-topic /camera/image_raw \
   roslaunch camera_driver camera.launch
 ```
 
+## 只读调查
+
+`run_diagnostic` 在 Worker 主机执行固定的 Linux 检查。模型只能选一个 `check`，不能传命令、路径或额外参数。每次超时 3 秒，最多返回 4096 个字符。`partial=true` 表示输出被截断。缺少工具、命令失败或超时会记录为 `unavailable`。
+
+| 检查项 | 用途 | Linux 工具 |
+|---|---|---|
+| `links`、`addresses`、`routes`、`sockets` | 网卡状态和错误计数、地址、IPv4 路由、套接字汇总 | ip、ss |
+| `usb`、`pci`、`disks` | USB 拓扑和速率、PCI 驱动绑定、块设备状态 | lsusb、lspci、lsblk |
+| `inodes`、`vmstat` | 根盘 inode 余量、内存与 I/O 等待 | df、vmstat |
+
+例如相机断流时，先用 `run_diagnostic(check="usb")` 看驱动绑定，再用 `inspect_devices` 核对设备节点和权限，最后采样图像 Topic。网卡错误是累计计数，需要比较两次读数。主机地址、路由及设备信息会进入调查证据并可能发给模型。
+
+单 Agent 调查可调用 `inspect_system`。默认返回 Worker 所在环境的 CPU 数、1/5/15 分钟负载、内存和根盘空间。指定 `category` 为 `gpu`、`network` 或 `temperature` 可分别查 NVIDIA 显卡、网卡累计计数或温度。GPU 依赖 nvidia-smi。远程部署时先确认 Worker 和故障节点是否同机。
+
+ROS 调查可用 `inspect_ros_topic(list_topics=true)` 浏览通道，再用 `inspect_ros_topic(topic="/image")` 查登记。默认 `query_metrics` 采样触发通道和直接上游，指定其他通道须在应用的 `topic_publishers` 中登记。配置 `ROBOTOPS_LOG_ROOTS` 后，`search_logs(filename="camera", keyword="timeout")` 按文件名和内容筛选，最多查最近 20 个匹配文件的尾部。
+
+文件读取默认关闭。若需开放，在 Worker 环境设置 `ROBOTOPS_READ_ROOT=/srv/robotops/read`，将可发送给模型的脱敏文本副本放在其下的应用 ID 子目录，例如 `/srv/robotops/read/robot/camera.yaml`。目录应由运维人员管理，对业务进程和 Worker 只读。不要放入密钥或原始敏感配置，关键词遮盖无法识别所有秘密。
+
+- `inspect_files()` 列出应用目录，传相对子目录可继续浏览。每层最多检查 200 项。
+- `inspect_files(path="camera.yaml", keyword="fps", start_line=1)` 在前 256 KiB 内查找匹配行。每次最多 50 行，每行最多 300 字符。有 `next_line` 时可继续读取。
+- 主机信息和文件内容可作为调查线索，单独引用它们不能确认业务根因或授权恢复。
+
 ## 查看结果
 
 - `GET /incidents/{id}` 查看事件和验收回执，通过 `automatic_run_id` 找到调查。
