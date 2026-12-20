@@ -117,16 +117,20 @@ class RosProbeObserver:
 
         命令本身是周期性的，到达采样窗口后主动超时并保留已经输出的部分。
         """
+        return self._sample_rate(self.topic, sample_seconds)
+
+    @staticmethod
+    def _sample_rate(topic: str, sample_seconds: float) -> dict:
         window = max(0.1, float(sample_seconds))
         # 不加 -w：固定窗口会在低频 Topic 上一直等不够条数，2 秒内算不出速率。
         text = run_command(
-            ["rostopic", "hz", self.topic],
+            ["rostopic", "hz", topic],
             timeout=window + 1.0, allow_partial=True,
         )
         rate = parse_average_rate(text)
         result = {
             "source": "rostopic hz",
-            "topic": self.topic,
+            "topic": topic,
             "window_seconds": window,
             "average_rate_hz": rate,
             "raw": text,
@@ -146,11 +150,8 @@ class RosProbeObserver:
             return self.query_metrics(seconds)
 
         def sample(topic):
-            probe = self if topic == self.topic else RosProbeObserver(
-                self.app_id, {"ros_fact": {"topic": topic}},
-            )
             try:
-                return probe.query_metrics(seconds)
+                return self._sample_rate(topic, seconds)
             except ObservationUnavailable as exc:
                 return {"topic": topic, "average_rate_hz": None, "error": str(exc)}
 

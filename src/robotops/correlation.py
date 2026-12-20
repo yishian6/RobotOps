@@ -1,6 +1,7 @@
 """只读关联视图。时间接近且存在依赖路径仅表示值得排查。"""
 
 from collections import defaultdict, deque
+from heapq import nsmallest
 from math import isfinite
 
 
@@ -60,7 +61,7 @@ def _parents(graph, start):
     return parents
 
 
-def correlate(anchor, neighbors, dependencies: dict, window_seconds: int) -> dict:
+def correlate(anchor, neighbors, dependencies: dict, window_seconds: int, *, limit=None) -> dict:
     target = anchor["component"]
     result = {
         "incident_id": anchor["incident_id"], "component": target,
@@ -68,7 +69,7 @@ def correlate(anchor, neighbors, dependencies: dict, window_seconds: int) -> dic
         "upstream_candidates": [], "relations": [],
     }
     if not target:
-        return result
+        return {**result, "reason": "unmapped_incident"}
 
     downstream = defaultdict(list)
     for child, sources in dependencies.items():
@@ -76,11 +77,14 @@ def correlate(anchor, neighbors, dependencies: dict, window_seconds: int) -> dic
             downstream[source].append(child)
     upstream = _parents(dependencies, target)
     consumers = _parents(downstream, target)
+    reachable = (upstream.keys() | consumers.keys()) - {target}
+    related = (r for r in neighbors if r["component"] in reachable)
+    if limit is not None:
+        # 只为最近的少量候选还原路径。API 和执行器不截断。
+        related = nsmallest(limit, related, key=lambda r: abs(r["observed_at_ms"] - anchor["observed_at_ms"]))
     candidates = set()
-    for row in neighbors:
+    for row in related:
         node = row["component"]
-        if node == target or (node not in upstream and node not in consumers):
-            continue
         is_upstream = node in upstream
         parents = upstream if is_upstream else consumers
         path = [node]
