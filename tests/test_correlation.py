@@ -6,7 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from robotops.agent.actions import execute_action
-from robotops.agent.workflow import investigate
+from robotops.agent.workflow import _usable_observation, investigate
 from robotops.api import create_app
 from robotops.config import Config
 from robotops.correlation import flow_analysis
@@ -19,10 +19,12 @@ from robotops.storage import Store
 def store(tmp_path):
     store = Store(tmp_path)
     store.register(ApplicationContract(
-        app_id="robot", components=["camera", "vision", "planner", "other"],
-        dependencies={"vision": ["camera"], "planner": ["vision"]},
+        app_id="robot", components=["camera", "vision", "planner", "other", "recorder"],
+        dependencies={"vision": ["camera"], "planner": ["vision"], "recorder": ["camera"]},
         devices={"video": "/dev/video0"}, device_owners={"video": "camera"},
-        topic_publishers={"/image": "camera", "/result": "vision", "/audio": "other", "/plan": "planner"},
+        topic_publishers={
+            "/record": "recorder", "/image": "camera", "/result": "vision", "/audio": "other", "/plan": "planner",
+        },
         recovery_actions={
             name: {"target": name, "description": name, "command": ["/restart", name],
                    "verify": ["/verify", name], "allow_health_check": True}
@@ -246,3 +248,103 @@ def test_only_fresh_healthy_downstream_skips_model(store, command, health, reche
     targets = ["camera", "vision"] + ([] if recheck is None else ["vision"])
     assert [call.args[0] for call in command.call_args_list] == [["/verify", name] for name in targets]
     assert store.incident(downstream)["state"] == expected
+
+
+@pytest.mark.parametrize("first,second,delay", [
+    ("/image", "/image", 0),
+    ("/result", "/record", 0),
+    ("/image", "/result", 31000),
+])
+def test_target_mutex_independent_of_topology_and_window(store, command, first, second, delay):
+    active = proposed(store, fact(store, first, ms=10000))
+    pending = proposed(store, fact(store, second, ms=10000 + delay, seq=2))
+
+    def unhealthy(argv, timeout):
+        if command.call_count == 1:
+            execute_action(store, pending)
+        return int(argv[0] == "/verify")
+
+    command.side_effect = unhealthy
+    execute_action(store, active)
+    assert [c.args[0][0] for c in command.call_args_list].count("/restart") == 1
+    assert store.incident(pending["incident_id"])["action_receipt"]["state"] == "BLOCKED"
+
+
+@pytest.mark.parametrize("middle", [True, False])
+def test_transitive_upstream_first(store, middle):
+    planner = fact(store, "/plan", ms=50000)
+    vision = fact(store, "/result", ms=51000, seq=2) if middle else None
+    camera = fact(store, "/image", ms=52000)
+    fact(store, "/image", ms=19000, seq=2)
+    assert store.queued_automatic_incidents("robot", limit=1) == [camera]
+    proposed(store, camera)
+    assert store.queued_automatic_incidents("robot", limit=1) == [vision or planner]
+
+
+@pytest.mark.parametrize("second", ["/result", "/record"])
+def test_failed_recovery_not_repeated_for_pending_alarm(store, command, second):
+    command.side_effect = lambda argv, timeout: int(argv[0] == "/verify")
+    first = fact(store, "/result")
+    pending = fact(store, second, seq=2)
+    execute_action(store, proposed(store, first))
+    execute_action(store, proposed(store, pending))
+    assert [c.args[0][0] for c in command.call_args_list] == ["/verify", "/restart", "/verify", "/verify"]
+
+
+@pytest.mark.parametrize("receipt_age,expected_calls", [(0, 0), (31, 1)])
+def test_review_freshness_starts_at_acceptance(store, command, monkeypatch, receipt_age, expected_calls):
+    ms = time.time_ns() // 1_000_000 - 45000
+    downstream = fact(store, "/result", ms=ms)
+    upstream = fact(store, "/image", ms=ms + 500)
+    execute_action(store, proposed(store, upstream))
+    now = time.time_ns() + receipt_age * 10**9
+    monkeypatch.setattr("robotops.agent.workflow.time_ns", lambda: now)
+    complete = Mock(return_value={"message": {"role": "assistant", "content": "invalid"}})
+    run = investigate(store, None, downstream, complete, "fixture", automatic=True, enable_skills=False)
+    assert complete.call_count == expected_calls
+    if not expected_calls:
+        assert run["report"]["recommended_action"]["kind"] == "none"
+        execute_action(store, run)
+        assert store.incident(downstream)["state"] == "RESOLVED"
+        assert [c.args[0][1] for c in command.call_args_list] == ["camera", "vision", "vision"]
+
+
+@pytest.mark.parametrize("repair", [True, False])
+def test_ros_report_correction_within_budget(store, command, repair):
+    event = fact(store, "/image")
+    rounds = []
+
+    def complete(messages, tools):
+        rounds.append([t["function"]["name"] for t in tools])
+        turn = len(rounds)
+        if turn < 3:
+            name, args = "check_health", {"action": ("camera", "vision")[turn - 1]}
+        else:
+            name = "submit_report"
+            trigger = json.loads(messages[1]["content"])["incident"]["ros_fact"]["evidence_id"]
+            args = {"status": "needs_human" if turn == 4 and repair else "proposed",
+                    "summary": "待人工复核",
+                    "recommended_action": {"kind": "manual_review", "reason": "待查", "evidence_ids": [trigger]}}
+        return {"message": {"role": "assistant", "tool_calls": [{
+            "type": "function", "id": str(turn),
+            "function": {"name": name, "arguments": json.dumps(args)},
+        }]}}
+
+    run = investigate(store, None, event, complete, "fixture", automatic=True,
+                      max_model_calls=4, enable_skills=False)
+    assert run["state"] == "COMPLETED"
+    assert len(rounds) == 4 and rounds[2:] == [["submit_report"], ["submit_report"]]
+    assert (run["report"]["summary"] == "待人工复核") == repair
+    assert run["report"]["status"] == "needs_human"
+    assert command.call_count == 2
+
+
+@pytest.mark.parametrize("rate,usable", [(19.85, True), (0, True), (None, False), (False, False)])
+def test_upstream_rate_is_not_target_recovery_evidence(rate, usable):
+    entry = {"tool": "query_metrics", "raw": {"status": "ok", "data": {
+        "component": "vision", "average_rate_hz": None,
+        "upstream_outputs": [{"component": "camera", "average_rate_hz": rate}],
+    }}}
+    assert _usable_observation(entry) is usable
+    assert not _usable_observation(entry, "vision")
+    assert not _usable_observation(entry, "camera")

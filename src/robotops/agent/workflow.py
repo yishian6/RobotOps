@@ -30,6 +30,7 @@ from .prompt_loader import InvestigationPrompt, investigation_messages, load_inv
 from .skills import load_incident_skill, load_knowledge_skill
 
 SUBMIT_REPORT = "submit_report"
+RECOVERY_RECHECK_SECONDS = 30
 _REPORT_INSTRUCTION = (
     "先查能区分故障假设的现场观测。初始消息已有应用契约。历史案例和工作记忆按需使用。"
     "完整日志已经查过时，只为验证新的时间范围或新线索再查。"
@@ -140,7 +141,14 @@ def _usable_observation(entry: dict, target: str | None = None) -> bool:
     if data.get("available") is False:
         return False
     if tool == "query_metrics" and "average_rate_hz" in data:
-        return type(data["average_rate_hz"]) in (int, float)
+        if type(data["average_rate_hz"]) in (int, float):
+            return True
+        # 同窗上游读数可以支持调查假设，不能替代恢复目标自身的业务读数。
+        upstream = data.get("upstream_outputs")
+        return target is None and isinstance(upstream, list) and any(
+            isinstance(row, dict) and type(row.get("average_rate_hz")) in (int, float)
+            for row in upstream
+        )
     if target is None and tool != "inspect_execution":
         return tool in CONFIRMABLE_OBSERVATION_TOOLS
     if tool in {"inspect_execution", "inspect_process"}:
@@ -195,7 +203,7 @@ def _validate_report(
 
     # Load each cited source once for both the existing evidence checks and timing checks.
     observations = {eid: store.read_evidence(run_id, eid) for eid in references}
-    for hypothesis in validated.hypotheses:
+    for index, hypothesis in enumerate(validated.hypotheses):
         if hypothesis.assessment == "unverified":
             continue
         # 静默、退出这类触发观测只能证明"现象存在"，不能证明"原因成立"。
@@ -203,7 +211,7 @@ def _validate_report(
             _usable_observation(observations[eid]) for eid in hypothesis.evidence_ids
         ):
             raise ModelError(
-                "A confirmed hypothesis requires a live probe observation. "
+                f"hypotheses[{index}] ({hypothesis.assessment}): A confirmed hypothesis requires a live probe observation. "
                 "空日志、未知读数和触发事件不足以确认根因，请补充观测或将假设标为 unverified。"
             )
     action = validated.recommended_action
@@ -281,7 +289,7 @@ def _related_check(gateway, incident, contract, trigger_id):
     finished_ms = int(datetime.fromisoformat(parent["receipt_at"]).timestamp() * 1000)
     now_ms = time_ns() // 1_000_000
     if not (max(view["observed_at_ms"], parent["observed_at_ms"]) <= finished_ms <= now_ms
-            and now_ms - view["observed_at_ms"] <= view["window_seconds"] * 1000):
+            and now_ms - finished_ms <= RECOVERY_RECHECK_SECONDS * 1000):
         return None
     checks = [name for name, spec in contract["recovery_actions"].items()
               if spec["target"] == component and spec.get("allow_health_check")]
@@ -489,6 +497,7 @@ def investigate(
             messages, [*tools, report_tool], execute,
             validate,
             memory.current, {"agent_role": role, "investigation_mode": "single"}, metadata,
+            reserve_report_retry=automatic and ros_event and max_model_calls >= 4,
             final_tool=SUBMIT_REPORT, initial_evidence_ids=initial_evidence, report_ready=report_ready,
         )
         store.finish_run(run_id, report=report)

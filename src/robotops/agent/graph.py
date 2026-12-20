@@ -147,6 +147,7 @@ class InvestigationGraph:
         metadata: dict,
         *,
         final_tool: str,
+        reserve_report_retry: bool = False,
         deadline: float | None = None,
         initial_evidence_ids: tuple[str, ...] = (),
         report_ready: Callable[[dict], bool] | None = None,
@@ -182,8 +183,14 @@ class InvestigationGraph:
 
         def decision_instruction():
             if closing:
+                hint = ""
+                if reserve_report_retry:
+                    hint = ("proposed 至少要有一条受现场证据支持的 supported 假设，可仅确认现象。"
+                            "无法支持时提交 needs_human，不得编造根因。")
+                    if corrected:
+                        hint = "根据上轮校验错误修正报告，仅使用已有证据。" + hint
                 return {"closing_instruction": (
-                    f"本轮只调用 {final_tool} 提交报告，禁止更新记忆或继续查询；证据不足时说明待查项。"
+                    f"本轮只调用 {final_tool} 提交报告，禁止更新记忆或继续查询；证据不足时说明待查项。" + hint
                 )}
             if recovery.stalled_rounds and not is_branch:
                 return {"progress_hint": (
@@ -208,8 +215,11 @@ class InvestigationGraph:
                 closing = "no_progress"
             elif closing is None and budget["remaining"] == budget["reserved_for_parent_report"]:
                 closing = "model_call_budget"
+            elif closing is None and reserve_report_retry and budget["remaining"] == 1:
+                # 在硬上限内为报告校验失败留一次机会，首份报告通过即结束。
+                closing = "model_call_budget"
             can_correct = (
-                closing in {"no_progress", "health_verified"} and not corrected
+                closing in {"no_progress", "health_verified", "model_call_budget"} and not corrected
                 and budget["remaining"] > budget["reserved_for_parent_report"]
             )
             audit = {"model_budget": budget, "stalled_tool_batches": recovery.stalled_rounds}

@@ -66,23 +66,40 @@ def _device_block(event: dict, contract: ApplicationContract) -> str | None:
     return None
 
 
-def _related_receipt(db, incident_id, action, contract):
-    """在认领事务内查同一应用、同动作同目标、上下游同时告警的其他回执。"""
-    if not contract.dependencies:
-        return None
-    view = Store.relations_in_transaction(db, incident_id)
-    prior = None
-    for row in view["relations"]:
-        if row["receipt_action"] != action["action"] or row["receipt_target"] != action["target"]:
-            continue
-        state = row["receipt_state"]
-        if state == "RUNNING":
-            return row
-        if state in ("PASSED", "FAILED", "INTERRUPTED"):
-            finished = datetime.fromisoformat(row["receipt_at"])
-            if view["observed_at_ms"] <= int(finished.timestamp() * 1000):
-                prior = row
-    return prior
+def _target_receipt(db, incident_id, action, execution):
+    """运行中的动作跨时间窗互斥。已结束的动作只复核同一窗口内的旧告警。"""
+    running = db.execute(
+        """SELECT 1 FROM action_receipts a
+           JOIN incidents i ON i.id=a.incident_id
+           JOIN runs r ON r.id=a.run_id
+           LEFT JOIN execution_exits x ON x.incident_id=i.id
+           LEFT JOIN runner_events e ON e.incident_id=i.id
+           WHERE a.state='RUNNING' AND a.action=? AND i.id!=?
+             AND i.app_id=(SELECT app_id FROM incidents WHERE id=?)
+             AND (? IS NULL OR coalesce(x.execution_id,e.execution_id,?)=?)
+             AND json_extract(r.report,'$.recommended_action.target')=? LIMIT 1""",
+        (action["action"], incident_id, incident_id, execution, execution, execution, action["target"]),
+    ).fetchone()
+    if running:
+        return "RUNNING"
+    # 两侧均有实例 ID 时，execute_action 已按实例检查完整历史。
+    prior = db.execute(
+        """SELECT s.observed_at_ms, a.updated_at FROM incident_signals s
+           JOIN incident_signals p ON p.app_id=s.app_id
+             AND p.observed_at_ms BETWEEN s.observed_at_ms-30000 AND s.observed_at_ms+30000
+           JOIN action_receipts a ON a.incident_id=p.incident_id
+           JOIN runs r ON r.id=a.run_id
+           WHERE s.incident_id=? AND a.action=? AND a.state IN ('PASSED','FAILED','INTERRUPTED')
+             AND (s.execution_id IS NULL OR p.execution_id IS NULL)
+             AND json_extract(r.report,'$.recommended_action.target')=?
+           ORDER BY a.updated_at DESC LIMIT 1""",
+        (incident_id, action["action"], action["target"]),
+    ).fetchone()
+    if prior:
+        finished = datetime.fromisoformat(prior["updated_at"])
+        if prior["observed_at_ms"] <= int(finished.timestamp() * 1000):
+            return "FINISHED"
+    return None
 
 
 def execute_action(store: Store, run: dict) -> None:
@@ -141,11 +158,11 @@ def execute_action(store: Store, run: dict) -> None:
             ).fetchone()
             if previous and previous["state"] == "RUNNING":
                 blocked = "同一实例的恢复动作仍在执行"
-        linked = _related_receipt(db, incident_id, action, contract)
-        if linked and linked["receipt_state"] == "RUNNING":
-            blocked = "关联组件正在执行同一目标动作"
+        linked = None if blocked else _target_receipt(db, incident_id, action, execution)
+        if linked == "RUNNING":
+            blocked = "其他事件正在执行同一目标动作"
         elif linked and not spec.allow_health_check:
-            blocked = "关联组件已认领同一目标动作，未授权业务复核，不重复执行"
+            blocked = "其他事件已认领同一目标动作，未授权业务复核，不重复执行"
         if blocked:
             _finish_action(db, incident_id, "BLOCKED", blocked)
             return
