@@ -114,6 +114,7 @@ def main():
             return
     elif args.command == "collect-ros-facts":
         import os
+
         from .ros_facts import RosMonitor
 
         try:

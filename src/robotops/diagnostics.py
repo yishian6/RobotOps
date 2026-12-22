@@ -13,7 +13,6 @@ from .models import Model
 from .observations import ObservationUnavailable
 from .probes import MAX_OUTPUT_BYTES, run_command
 
-
 # 诊断计划只选择检查项，不拼接模型提供的命令、选项或路径。
 _CHECKS = {
     "links": ("ip", "-s", "link", "show"),

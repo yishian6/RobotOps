@@ -9,10 +9,10 @@ from time import time_ns
 from pydantic import ValidationError
 
 from ..config import ContextWindow
+from ..diagnostics import read_root
 from ..knowledge import has_knowledge_pages
 from ..models import DiagnosticReport, get_runner_event
 from ..observations import ObservationSource, log_rows_key
-from ..diagnostics import read_root
 from ..probes import RosProbeObserver, log_roots, probe_observer
 from ..retrieval import CaseLibrary
 from ..storage import Store

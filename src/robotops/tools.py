@@ -17,7 +17,14 @@ from pydantic import AwareDatetime, Field, TypeAdapter, ValidationError
 from .agent.actions import check_health
 from .agent.memory import EvidenceID, MemoryStore, WorkingMemory
 from .correlation import flow_analysis
-from .diagnostics import DiagnosticArgs, FileArgs, SystemArgs, inspect_files, inspect_system, run_diagnostic
+from .diagnostics import (
+    DiagnosticArgs,
+    FileArgs,
+    SystemArgs,
+    inspect_files,
+    inspect_system,
+    run_diagnostic,
+)
 from .evidence_cache import evidence_file_stamp
 from .knowledge import incident_kind, search_knowledge
 from .models import (

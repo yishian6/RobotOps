@@ -20,7 +20,14 @@ from robotops.config import Config
 from robotops.models import ApplicationContract, IncidentCreate
 from robotops.probes import RosProbeObserver
 from robotops.retrieval import CaseCreate, CaseLibrary
-from robotops.ros_facts import CollectorWatch, RosMonitor, RosFact, investigate_fact, replay_facts, watch_facts
+from robotops.ros_facts import (
+    CollectorWatch,
+    RosFact,
+    RosMonitor,
+    investigate_fact,
+    replay_facts,
+    watch_facts,
+)
 from robotops.runner import run_application
 from robotops.storage import Store
 from robotops.tools import ToolGateway
