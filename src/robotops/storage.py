@@ -190,6 +190,7 @@ class Store:
                     run_id TEXT NOT NULL REFERENCES runs, action TEXT NOT NULL,
                     state TEXT NOT NULL, detail TEXT NOT NULL, updated_at TEXT NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS running_actions ON action_receipts(action) WHERE state='RUNNING';
             """)
             # 0.5 的 UNIQUE(execution_id, pattern) 会阻止同一进程恢复后再次告警。
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='console_events'").fetchone():
@@ -441,18 +442,26 @@ class Store:
                 (app_id, limit),
             )]
 
-            # 单条领取只找已排队的直接上游，不构造传播路径、不加载报告。
+            # 契约已校验为 DAG。按最长依赖距离优先，所有层共用队首告警的时间窗。
             if queued and limit == 1:
                 parent = db.execute(
-                    """SELECT p.incident_id FROM incident_signals s
-                       JOIN applications a ON a.app_id=s.app_id
+                    """WITH RECURSIVE anchor AS (
+                           SELECT s.*, a.contract FROM incident_signals s
+                           JOIN applications a ON a.app_id=s.app_id
+                           WHERE s.incident_id=? AND s.kind IN ('topic_silent','topic_startup_timeout')
+                       ), upstream(component, depth) AS (
+                           SELECT component, 0 FROM anchor
+                           UNION
+                           SELECT edge.value, u.depth+1 FROM upstream u CROSS JOIN anchor s
+                           JOIN json_each(s.contract,'$.dependencies.'||u.component) edge
+                       )
+                       SELECT p.incident_id FROM anchor s
                        JOIN incident_signals p ON p.app_id=s.app_id
                          AND p.observed_at_ms BETWEEN s.observed_at_ms-30000 AND s.observed_at_ms+30000
+                       JOIN upstream u ON u.component=p.component AND u.depth>0
                        JOIN ros_fact_tasks t ON t.incident_id=p.incident_id AND t.run_id IS NULL
                        JOIN incidents i ON i.id=p.incident_id AND i.state='OPEN'
-                       WHERE s.incident_id=? AND s.kind IN ('topic_silent','topic_startup_timeout')
-                         AND p.component IN (SELECT value FROM json_each(a.contract,'$.dependencies.'||s.component))
-                       ORDER BY p.observed_at_ms, p.incident_id LIMIT 1""", (queued[0],),
+                       ORDER BY u.depth DESC, p.observed_at_ms, p.incident_id LIMIT 1""", (queued[0],),
                 ).fetchone()
                 if parent:
                     return [parent[0]]
