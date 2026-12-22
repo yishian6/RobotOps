@@ -179,6 +179,10 @@ class Store:
                     execution_id TEXT NOT NULL UNIQUE REFERENCES executions,
                     state TEXT NOT NULL, checked_at TEXT, topic_acceptance TEXT
                 );
+                CREATE TABLE IF NOT EXISTS collector_outages (
+                    app_id TEXT PRIMARY KEY REFERENCES applications,
+                    incident_id TEXT NOT NULL UNIQUE REFERENCES incidents
+                );
                 CREATE TABLE IF NOT EXISTS ros_fact_tasks (
                     source_id TEXT NOT NULL, sequence INTEGER NOT NULL,
                     incident_id TEXT NOT NULL UNIQUE REFERENCES incidents,
@@ -369,6 +373,20 @@ class Store:
             (incident_id, request.app_id, request.symptom, request.source, timestamp),
         )
         return incident_id
+
+    def collector_offline(self, app_id: str, offline: bool) -> None:
+        """Persist one outage across Worker restarts, separate from automatic ROS tasks."""
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT incident_id FROM collector_outages WHERE app_id=?", (app_id,)).fetchone()
+            if offline and not row:
+                incident = self._insert_incident(db, IncidentCreate(
+                    app_id=app_id, source="detector", symptom="ROS collector heartbeat timeout",
+                ), utc_now())
+                db.execute("INSERT INTO collector_outages VALUES (?, ?)", (app_id, incident))
+            elif not offline and row:
+                db.execute("UPDATE incidents SET state='RESOLVED' WHERE id=? AND state='OPEN'", (row[0],))
+                db.execute("DELETE FROM collector_outages WHERE app_id=?", (app_id,))
 
     def ingest_ros_fact(self, app_id: str, fact: dict) -> str | None:
         """Persist a new observation and its task, returning the incident ID."""

@@ -70,7 +70,47 @@ build/ros1_facts/robotops_ros1_facts camera /camera/image_raw 2000 \
   data/camera-ros-facts.sock data/camera-ros-facts.db --startup-timeout-ms 10000
 ```
 
-示例等待首条消息 10 秒，收到消息后连续 2 秒未更新即触发调查。独立 launch 可选用一次性退出重启和原 Topic 验收，该模式与登记恢复动作互斥。
+示例等待首条消息 10 秒，收到消息后连续 2 秒未更新即触发调查。
+
+### 一个进程监控多个 Topic
+
+将应用登记时使用的 JSON 保存为 robot.json，例如
+
+~~~json
+{"app_id":"robot","components":["camera","vision"],"dependencies":{"vision":["camera"]},"topic_publishers":{"/image":"camera","/result":"vision"}}
+~~~
+
+将部署参数集中到同目录的 monitor.json。两个进程使用同一份文件，相对路径以该文件所在目录为准。先登记 robot.json 并创建 data 目录，采集器可执行文件放在 PATH 中，或用 --ros-facts-bin 指定路径。
+
+~~~json
+{
+  "contract": "robot.json",
+  "socket": "data/robot.sock",
+  "facts_db": "data/robot.db",
+  "silence_ms": 4000,
+  "startup_timeout_ms": 10000,
+  "heartbeat_ms": 5000,
+  "offline_ms": 15000,
+  "overrides": {"/result": {"silence_ms": 2000}}
+}
+~~~
+
+~~~bash
+# 终端一
+uv run --env-file .env robotops watch-ros-facts --config monitor.json
+# 终端二，加载 Noetic 后运行。启动器直接替换为 C++ 进程。
+uv run robotops collect-ros-facts --config monitor.json --ros-facts-bin build/ros1_facts/robotops_ros1_facts
+~~~
+
+默认停发阈值 2000 毫秒，未设置首帧超时则不检查首帧。overrides 只接受契约 topic_publishers 里的通道，可覆盖 silence_ms 和 startup_timeout_ms。更改配置后重启两端。旧命令仍可使用，单通道命令后可追加 --topic /result 2000。
+
+同一轮检测共用计时点，空轮不写库。多条告警在一次 SQLite 事务中提交，再分别发送通知。任一写入失败会回滚整批，采集器报错退出，建议由进程管理器拉起。事务只覆盖采集库，Worker 仍逐条导入。
+
+默认每 5 秒从采集主循环发送一次心跳，连续 15 秒未收到会创建一条采集链路异常事件。offline_ms 至少是 heartbeat_ms 的两倍。配置模式从 Worker 启动计时，旧命令从第一次收到心跳计时。相同离线周期只创建一条告警，重启 Worker 不会重复建单。重新收到心跳只关闭仍为 OPEN 的采集告警，不触发模型、设备恢复或业务验收。心跳丢失也可能由通知路径异常引起。
+
+一个应用共用一个采集进程、一把库锁、一个通知地址和一个事实库。各通道独立计时，序号在库内统一递增。升级时先停旧采集器并用旧 Worker 补齐各库积压，再升级 Worker 和采集器。可沿用其中一个旧库，历史行沿用原 Topic，其他旧库不会自动合并。旧版 Worker 无法区分新库的多通道记录。
+
+独立 launch 可选用一次性退出重启和原 Topic 验收，该模式与登记恢复动作互斥。
 
 ```bash
 uv run robotops run --restart-on-exit --verify-topic /camera/image_raw \

@@ -1,7 +1,6 @@
 """Import ROS observations and dispatch read-only investigations."""
 
 import errno
-import fcntl
 import json
 import socket
 import sqlite3
@@ -13,17 +12,86 @@ from pathlib import Path
 from time import monotonic
 from typing import Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, TypeAdapter, model_validator
 
 from .agent.client import DeepSeekClient
 from .agent.prompt_loader import load_investigation_prompt
 from .agent.workflow import investigate
 from .config import Config
-from .models import Identifier, Model, RosTopic
+from .models import ApplicationContract, Identifier, Model, RosTopic
 from .storage import ConflictError, Store
 
 REPLAY_BATCH_SIZE = 32
 REPLAY_INTERVAL_SECONDS = 1.0
+
+
+class TopicTiming(Model):
+    silence_ms: int | None = Field(default=None, ge=100, le=86400000)
+    startup_timeout_ms: int | None = Field(default=None, ge=100, le=86400000)
+
+
+class RosMonitor(Model):
+    """Shared deployment settings. Resolve paths relative to this file, not the launch directory."""
+    contract: Path
+    socket: Path
+    facts_db: Path
+    silence_ms: int = Field(default=2000, ge=100, le=86400000)
+    startup_timeout_ms: int | None = Field(default=None, ge=100, le=86400000)
+    heartbeat_ms: int = Field(default=5000, ge=100, le=86400000)
+    offline_ms: int = Field(default=15000, ge=300, le=259200000)
+    overrides: dict[RosTopic, TopicTiming] = Field(default_factory=dict)
+
+    @classmethod
+    def load(cls, path: Path):
+        settings = cls.model_validate_json(path.read_bytes(), strict=True)
+        for field in ("contract", "socket", "facts_db"):
+            setattr(settings, field, (path.resolve().parent / getattr(settings, field)).absolute())
+        contract = ApplicationContract.model_validate_json(settings.contract.read_bytes())
+        if not contract.topic_publishers or settings.overrides.keys() - contract.topic_publishers.keys():
+            raise ValueError("Expected registered topics in topic_publishers")
+        if settings.offline_ms < 2 * settings.heartbeat_ms:
+            raise ValueError("offline_ms must span at least two heartbeat intervals")
+        if settings.socket == settings.facts_db:
+            raise ValueError("Socket and facts database must have different paths")
+        return settings, contract.app_id
+
+    def collector_args(self) -> list[str]:
+        args = ["--config", str(self.contract), str(self.silence_ms), str(self.socket), str(self.facts_db)]
+        if self.startup_timeout_ms:
+            args.extend(["--startup-timeout-ms", str(self.startup_timeout_ms)])
+        args.extend(["--heartbeat-ms", str(self.heartbeat_ms)])
+        for topic, spec in self.overrides.items():
+            args.extend(["--topic", topic, str(spec.silence_ms or self.silence_ms)])
+            if spec.startup_timeout_ms:
+                args.extend(["--startup-timeout-ms", str(spec.startup_timeout_ms)])
+        return args
+
+
+class Heartbeat(Model):
+    kind: Literal["collector_heartbeat"]
+    app_id: Identifier
+
+
+class CollectorWatch:
+    def __init__(self, store: Store, app_id: str, timeout: float | None):
+        self.store, self.app_id = store, app_id
+        self.timeout = timeout or 15
+        # Legacy listeners also accept Runner events alone. Arm them on the first heartbeat.
+        self.last = monotonic() if timeout else None
+        self.offline = None
+
+    def update(self, received: bool = False):
+        now = monotonic()
+        if received:
+            self.last = now
+        elif self.last is None or now - self.last < self.timeout:
+            return
+        offline = not received
+        if offline != self.offline:
+            self.store.collector_offline(self.app_id, offline)
+            self.offline = offline
+            print(f"ROS collector {self.app_id}: {'heartbeat timeout' if offline else 'online'}",
+                  file=sys.stderr, flush=True)
 
 
 class FactSource(Model):
@@ -82,16 +150,16 @@ def replay_facts(store: Store, app_id: str, path: Path, *, limit: int = REPLAY_B
             ((store.root / "runtime.db").as_uri() + "?mode=ro",),
         )
         # Earlier collectors could also store a retired observation in this table.
-        legacy_rate = db.execute(
-            "SELECT 1 FROM pragma_table_info('topic_silences') WHERE name='rate'",
-        ).fetchone()
-        silence_only = "f.rate IS NULL AND " if legacy_rate else ""
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(topic_silences)")}
+        silence_only = "f.rate IS NULL AND " if "rate" in columns else ""
+        # Upgraded databases retain source.topic for records written before multi-topic collection.
+        topic = "COALESCE(f.topic, ?)" if "topic" in columns else "?"
         missing = db.execute(
-            "SELECT f.sequence, f.observed_at_ms, f.last_message_at_ms, f.silent_ms, f.threshold_ms "
+            f"SELECT {topic} AS topic, f.sequence, f.observed_at_ms, f.last_message_at_ms, f.silent_ms, f.threshold_ms "
             f"FROM topic_silences f WHERE {silence_only}NOT EXISTS ("
             "SELECT 1 FROM platform.ros_fact_tasks t WHERE t.source_id=? AND t.sequence=f.sequence"
             ") ORDER BY f.sequence LIMIT ?",
-            (source.source_id, limit),
+            (source.topic, source.source_id, limit),
         ).fetchall()
     source_fields = source.model_dump()
     imported = 0
@@ -146,9 +214,11 @@ def investigate_fact(
 
 def watch_facts(
     config: Config, app_id: str, socket_path: Path | None, *, once: bool, max_model_calls: int,
-    facts_db: Path | None = None, enable_skills: bool = True,
+    facts_db: Path | None = None, enable_skills: bool = True, offline_seconds: float | None = None,
 ) -> int:
     """Receive live observations while a single background worker handles investigations."""
+    import fcntl
+
     store = Store(config.data_dir, redis_cache_url=config.redis_cache_url)
     store.contract(app_id)
     path = socket_path or store.root / f"{app_id}-ros-facts.sock"
@@ -181,12 +251,15 @@ def watch_facts(
             try:
                 path.chmod(0o600)
                 store.interrupt_automatic_runs(app_id)
-                listener.settimeout(REPLAY_INTERVAL_SECONDS)
+                heartbeat = CollectorWatch(store, app_id, offline_seconds)
+                messages = TypeAdapter(RosFact | Heartbeat)
+                listener.settimeout(min(REPLAY_INTERVAL_SECONDS, heartbeat.timeout / 3))
                 with ThreadPoolExecutor(max_workers=2) as worker:
                     active = None
                     replay = None
                     replay_at = retry_at = 0.0
                     while True:
+                        heartbeat.update()
                         if active is not None and active.done():
                             handled = active.result()
                             if once:
@@ -217,12 +290,15 @@ def watch_facts(
                         try:
                             if len(payload) > 4096:
                                 raise ValueError("ROS fact exceeded 4 KiB")
-                            fact = RosFact.model_validate_json(payload)
+                            fact = messages.validate_json(payload)
                             if fact.app_id != app_id:
                                 raise ValueError("ROS fact belongs to a different application")
                         except ValueError as exc:
                             print(f"Invalid ROS 1 observation: {exc}", file=sys.stderr)
                             continue
-                        store.ingest_ros_fact(app_id, fact.model_dump())
+                        if isinstance(fact, Heartbeat):
+                            heartbeat.update(received=True)
+                        else:
+                            store.ingest_ros_fact(app_id, fact.model_dump())
             finally:
                 path.unlink(missing_ok=True)

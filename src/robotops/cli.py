@@ -39,7 +39,11 @@ def main():
     facts = commands.add_parser(
         "watch-ros-facts", help="Receive local ROS 1 facts and automatically investigate new faults",
     )
-    facts.add_argument("app_id")
+    collect = commands.add_parser("collect-ros-facts", help="Start the ROS collector with shared settings")
+    collect.add_argument("--config", required=True, type=Path)
+    collect.add_argument("--ros-facts-bin", default="robotops_ros1_facts")
+    facts.add_argument("app_id", nargs="?")
+    facts.add_argument("--config", type=Path, help="Shared ROS monitor JSON")
     facts.add_argument("--socket", type=Path, help="Path to the local Unix datagram socket")
     facts.add_argument("--facts-db", type=Path, help="Read-only startup replay source")
     facts.add_argument("--once", action="store_true", help="Investigate one pending or new fact and exit")
@@ -108,16 +112,34 @@ def main():
                 sleep(config.monitor_interval_seconds)
         except KeyboardInterrupt:
             return
+    elif args.command == "collect-ros-facts":
+        import os
+        from .ros_facts import RosMonitor
+
+        try:
+            settings, _ = RosMonitor.load(args.config)
+            os.execvp(args.ros_facts_bin, [args.ros_facts_bin, *settings.collector_args()])
+        except (OSError, ValueError) as exc:
+            collect.error(str(exc))
     elif args.command == "watch-ros-facts":
-        from .ros_facts import watch_facts
+        from .ros_facts import RosMonitor, watch_facts
 
         if args.max_model_calls < 1:
             facts.error("expected a positive model-call budget")
         try:
+            timeout = None
+            if args.config:
+                if args.app_id or args.socket or args.facts_db:
+                    facts.error("--config replaces app_id, --socket and --facts-db")
+                settings, args.app_id = RosMonitor.load(args.config)
+                args.socket, args.facts_db = settings.socket, settings.facts_db
+                timeout = settings.offline_ms / 1000
+            elif not args.app_id:
+                facts.error("provide app_id or --config")
             return watch_facts(
                 Config.load(), args.app_id, args.socket, once=args.once,
                 max_model_calls=args.max_model_calls, facts_db=args.facts_db,
-                enable_skills=not args.no_skills,
+                enable_skills=not args.no_skills, offline_seconds=timeout,
             )
         except KeyboardInterrupt:
             return

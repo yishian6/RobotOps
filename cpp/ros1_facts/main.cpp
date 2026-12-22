@@ -16,15 +16,18 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <memory>
 #include <optional>
 #include <regex>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <vector>
 
 namespace {
 using Json = nlohmann::json;
@@ -125,6 +128,12 @@ private:
     int handle_;
 };
 
+struct Silence {
+    std::string topic;
+    std::optional<std::int64_t> last_message;
+    Milliseconds elapsed, threshold;
+};
+
 class FactDatabase {
 public:
     explicit FactDatabase(const std::string& path) {
@@ -185,48 +194,74 @@ public:
             );
         )sql");
         if (migrate) {
+            // Retired rate observations must not become silences during schema upgrade.
+            const bool has_rate = Statement(handle,
+                "SELECT 1 FROM pragma_table_info('legacy_topic_silences') WHERE name='rate'").next();
+            const std::string copy = "INSERT INTO topic_silences SELECT sequence, observed_at_ms, "
+                "last_message_at_ms, silent_ms, threshold_ms FROM legacy_topic_silences";
+            execute((copy + (has_rate ? " WHERE rate IS NULL" : "")).c_str());
             // Keep the old high-water mark, including any sequences whose rows were deleted.
             execute(R"sql(
-                INSERT INTO topic_silences SELECT * FROM legacy_topic_silences;
                 DELETE FROM sqlite_sequence WHERE name = 'topic_silences';
                 UPDATE sqlite_sequence SET name = 'topic_silences' WHERE name = 'legacy_topic_silences';
                 DROP TABLE legacy_topic_silences;
             )sql");
         }
+        // Existing rows inherit the original source.topic. Never rewrite that fallback.
+        if (!Statement(handle, "SELECT 1 FROM pragma_table_info('topic_silences') WHERE name='topic'").next()) {
+            execute("ALTER TABLE topic_silences ADD COLUMN topic TEXT");
+        }
         execute("COMMIT");
     }
 
-    void bind_source(const std::string& app, const std::string& topic) {
+    void bind_source(const std::string& app, const std::string& legacy_topic) {
         auto* handle = database_.get();
         Statement create_source(
             handle, "INSERT OR IGNORE INTO source VALUES (1, lower(hex(randomblob(16))), ?, ?)");
         create_source.bind(1, app);
-        create_source.bind(2, topic);
+        create_source.bind(2, legacy_topic);
         create_source.next();
 
-        Statement source(handle, "SELECT id, app, topic FROM source WHERE slot=1");
-        if (!source.next() || source.text(1) != app || source.text(2) != topic) {
-            throw std::invalid_argument("Facts database is already bound to another app or Topic");
+        Statement source(handle, "SELECT id, app FROM source WHERE slot=1");
+        if (!source.next() || source.text(1) != app) {
+            throw std::invalid_argument("Facts database is already bound to another app");
         }
-        source_ = {{"source_id", source.text(0)}, {"app_id", app}, {"topic", topic}};
+        source_ = {{"source_id", source.text(0)}, {"app_id", app}};
     }
 
-    Json record(std::optional<std::int64_t> last_message_at_ms, Milliseconds silence,
-                Milliseconds threshold) {
-        const auto observed_at_ms = now_ms();
+    std::vector<Json> record_batch(const std::vector<Silence>& pending) {
+        std::vector<Json> facts;
+        if (pending.empty()) return facts;
+        auto* db = database_.get();
+        check(db, sqlite3_exec(db, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr));
+        try {
+            const auto observed = now_ms();
+            for (const auto& item : pending) facts.push_back(record(item, observed));
+            check(db, sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr));
+        } catch (...) {
+            sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+            throw;
+        }
+        return facts;
+    }
+
+private:
+    Json record(const Silence& item, std::int64_t observed_at_ms) {
+        const auto& [topic, last_message_at_ms, silence, threshold] = item;
         Statement row(database_.get(), R"sql(
-            INSERT INTO topic_silences (observed_at_ms, last_message_at_ms, silent_ms, threshold_ms)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO topic_silences (observed_at_ms, last_message_at_ms, silent_ms, threshold_ms, topic)
+            VALUES (?, ?, ?, ?, ?)
         )sql");
         row.bind(1, observed_at_ms);
         row.bind(2, last_message_at_ms);
         row.bind(3, silence.count());
         row.bind(4, threshold.count());
+        row.bind(5, topic);
         row.next();
 
         Json fact = source_;
         fact.update({
-            {"sequence", sqlite3_last_insert_rowid(database_.get())},
+            {"topic", topic}, {"sequence", sqlite3_last_insert_rowid(database_.get())},
             {"kind", last_message_at_ms ? "topic_silent" : "topic_startup_timeout"},
             {"observed_at_ms", observed_at_ms},
             {"last_message_at_ms", last_message_at_ms ? Json(*last_message_at_ms) : Json(nullptr)},
@@ -235,7 +270,6 @@ public:
         return fact;
     }
 
-private:
     std::unique_ptr<sqlite3, decltype(&sqlite3_close)> database_{nullptr, sqlite3_close};
     Json source_;
 };
@@ -262,8 +296,7 @@ public:
         const auto body = fact.dump();
         if (sendto(handle_, body.data(), body.size(), MSG_DONTWAIT,
                    reinterpret_cast<const sockaddr*>(&address_), sizeof(address_)) < 0) {
-            ROS_WARN_STREAM("ROS fact " << fact["sequence"] << " recorded locally, push failed: "
-                            << std::strerror(errno));
+            ROS_WARN_STREAM_THROTTLE(10, "ROS notification failed: " << std::strerror(errno));
         }
     }
 
@@ -274,22 +307,21 @@ private:
 
 class TopicObserver {
 public:
-    TopicObserver(ros::NodeHandle& node, FactDatabase& database, const FactPublisher& publisher,
-                  const std::string& topic, Milliseconds threshold,
-                  std::optional<Milliseconds> startup_timeout)
-        : database_(database), publisher_(publisher), threshold_(threshold),
+    TopicObserver(ros::NodeHandle& node, const std::string& topic, Milliseconds threshold,
+                  std::optional<Milliseconds> startup_timeout, SteadyClock::time_point started)
+        : topic_(topic), threshold_(threshold), started_(started),
           startup_timeout_(startup_timeout),
           subscriber_(node.subscribe(topic, 1, &TopicObserver::receive, this)) {}
 
-    void poll() {
+    void poll(SteadyClock::time_point now, std::vector<Silence>& pending) {
         const auto threshold = last_message_ ? std::optional(threshold_) : startup_timeout_;
         if (!threshold || recorded_) {
             return;
         }
         const auto silence = std::chrono::duration_cast<Milliseconds>(
-            SteadyClock::now() - last_message_.value_or(started_));
+            now - last_message_.value_or(started_));
         if (silence >= *threshold) {
-            publisher_.publish(database_.record(last_message_at_ms_, silence, *threshold));
+            pending.push_back({topic_, last_message_at_ms_, silence, *threshold});
             recorded_ = true;
         }
     }
@@ -301,15 +333,14 @@ private:
         recorded_ = false;
     }
 
-    FactDatabase& database_;
-    const FactPublisher& publisher_;
+    std::string topic_;
     Milliseconds threshold_;
+    const SteadyClock::time_point started_;
     std::optional<Milliseconds> startup_timeout_;
     std::optional<SteadyClock::time_point> last_message_;
     std::optional<std::int64_t> last_message_at_ms_;
     bool recorded_ = false;
     ros::Subscriber subscriber_;
-    const SteadyClock::time_point started_ = SteadyClock::now();
 };
 
 class TopicAcceptance {
@@ -416,41 +447,104 @@ int main(int argc, char** argv) {
         if (argc == 6 && std::string_view(argv[1]) == "--verify-topic") {
             return verify_topic(argv[2], integer(argv[3]), integer(argv[4]), integer(argv[5]));
         }
-        if (argc != 6 && (argc != 8 || std::string_view(argv[6]) != "--startup-timeout-ms")) {
-            std::cerr << "Usage: robotops_ros1_facts APP_ID /TOPIC SILENCE_MS SOCKET DATABASE"
-                         " [--startup-timeout-ms TIMEOUT_MS]\n"
+        if (argc < 6) {
+            std::cerr << "Usage: robotops_ros1_facts (APP_ID /TOPIC | --config CONTRACT.json) SILENCE_MS SOCKET DATABASE"
+                         " [--startup-timeout-ms MS] [--heartbeat-ms MS] [--topic /TOPIC SILENCE_MS [--startup-timeout-ms MS]]...\n"
                          "       robotops_ros1_facts --init-db DATABASE\n"
                          "       robotops_ros1_facts --verify-topic /TOPIC GAP_MS WINDOW_MS TIMEOUT_MS\n";
             return 2;
         }
 
-        const std::string app = argv[1];
-        const std::string topic = argv[2];
-        const auto threshold = integer(argv[3]);
-        const std::string database_path = argv[5];
-        std::optional<Milliseconds> startup_timeout;
-        if (argc == 8) {
-            const auto timeout = integer(argv[7]);
-            if (timeout < 100 || timeout > 86400000) {
-                throw std::invalid_argument("Invalid Topic startup timeout");
+        auto duration = [](const char* value) {
+            const auto ms = integer(value);
+            if (ms < 100 || ms > 86400000) {
+                throw std::invalid_argument("Timeout must be 100..86400000 ms");
             }
-            startup_timeout = Milliseconds(timeout);
+            return Milliseconds(ms);
+        };
+        int pos = 6;
+        auto startup = [&](std::optional<Milliseconds> fallback) {
+            if (pos + 1 < argc && std::string_view(argv[pos]) == "--startup-timeout-ms") {
+                pos += 2;
+                return std::optional<Milliseconds>(duration(argv[pos - 1]));
+            }
+            return fallback;
+        };
+        struct Timing {
+            Milliseconds silence;
+            std::optional<Milliseconds> first;
+        };
+        const Timing defaults{duration(argv[3]), startup(std::nullopt)};
+        Milliseconds heartbeat(5000);
+        if (pos + 1 < argc && std::string_view(argv[pos]) == "--heartbeat-ms") {
+            heartbeat = duration(argv[pos + 1]);
+            pos += 2;
         }
-        if (!std::regex_match(app, std::regex("[a-z][a-z0-9_-]{0,63}")) ||
-            !valid_topic(topic) ||
-            threshold < 100 || threshold > 86400000) {
-            throw std::invalid_argument("Invalid app, Topic, or silence threshold");
+        std::string app = argv[1];
+        const bool from_contract = app == "--config";
+        std::map<std::string, Timing> topics;
+        if (from_contract) {
+            std::ifstream input(argv[2]);
+            if (!input) throw std::invalid_argument("Cannot open application contract");
+            Json contract;
+            input >> contract;
+            app = contract.at("app_id").get<std::string>();
+            const auto& publishers = contract.at("topic_publishers");
+            if (!publishers.is_object() || publishers.empty()) {
+                throw std::invalid_argument("Expected a non-empty topic_publishers object");
+            }
+            for (auto it = publishers.begin(); it != publishers.end(); ++it) {
+                topics.emplace(it.key(), defaults);
+            }
+        } else {
+            topics.emplace(argv[2], defaults);
         }
-        CollectorLock lock(database_path);
-        FactDatabase database(database_path);
-        database.bind_source(app, topic);
+        std::set<std::string> overrides;
+        while (pos < argc) {
+            if (pos + 2 >= argc || std::string_view(argv[pos]) != "--topic") {
+                throw std::invalid_argument("Expected --topic /TOPIC SILENCE_MS");
+            }
+            const std::string topic = argv[pos + 1];
+            const auto silence = duration(argv[pos + 2]);
+            pos += 3;
+            const bool registered = topics.count(topic) != 0;
+            if (registered != from_contract || !overrides.insert(topic).second) {
+                throw std::invalid_argument("Duplicate or unregistered Topic: " + topic);
+            }
+            topics.insert_or_assign(topic, Timing{silence, startup(defaults.first)});
+        }
+        if (!std::regex_match(app, std::regex("[a-z][a-z0-9_-]{0,63}"))) {
+            throw std::invalid_argument("Invalid application ID");
+        }
+        for (const auto& entry : topics) {
+            if (!valid_topic(entry.first)) throw std::invalid_argument("Invalid Topic");
+        }
+
+        CollectorLock lock(argv[5]);
+        FactDatabase database(argv[5]);
+        database.bind_source(app, topics.begin()->first);
         FactPublisher publisher(argv[4]);
         ros::NodeHandle node;
-        TopicObserver observer(node, database, publisher, topic, Milliseconds(threshold), startup_timeout);
+        const auto started = SteadyClock::now();
+        std::vector<std::unique_ptr<TopicObserver>> observers;
+        for (const auto& [topic, timing] : topics) {
+            observers.push_back(std::make_unique<TopicObserver>(
+                node, topic, timing.silence, timing.first, started));
+        }
+        auto next_heartbeat = SteadyClock::now();
+        std::vector<Silence> pending;
         ros::WallRate rate(50);
         while (ros::ok()) {
             ros::spinOnce();
-            observer.poll();
+            const auto now = SteadyClock::now();
+            pending.clear();
+            for (auto& observer : observers) observer->poll(now, pending);
+            // Publish only after the complete polling round is durable.
+            for (const auto& fact : database.record_batch(pending)) publisher.publish(fact);
+            if (now >= next_heartbeat) {
+                publisher.publish(Json{{"kind", "collector_heartbeat"}, {"app_id", app}});
+                next_heartbeat = now + heartbeat;
+            }
             rate.sleep();
         }
     } catch (const std::exception& error) {
