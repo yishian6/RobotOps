@@ -1,23 +1,40 @@
 # RobotOps
 
-面向 Linux 和 ROS 1 的故障诊断 Agent。程序异常退出、控制台报错、设备断连、业务进度停滞或 Topic 超时时，RobotOps 自动收集现场信息，生成诊断报告，并对已授权的恢复动作做执行前复核和事后验收。
+**面向机器人应用的故障诊断与恢复 Agent**
 
-**开发版** `0.6.0` · Python 3.11+ · C++17 · LangGraph · DeepSeek · SQLite
+RobotOps 将 ROS Topic、进程和设备异常转化为故障事件，结合大模型、现场观测与历史知识开展调查，并通过受约束的恢复动作和业务验收完成故障处理。
 
-## 项目架构
+[快速开始](#快速开始) · [工作流程](#工作流程) · [ROS-1-接入](#ros-1-接入) · [项目结构](#项目结构)
 
-| 模块 | 职责 |
-|---|---|
-| C++ 采集器 | 监测 ROS 1 首条消息超时和发布后停发。事实先写入 SQLite，再通过 Unix Socket 通知 Worker |
-| Python Runner 与 Worker | 监测进程、控制台、设备和进度文件。领取事件，回放漏接的 ROS 事实并去重 |
-| 诊断 Agent | 按故障加载 Skill，调用只读工具，按需查 Wiki 和已验证案例。默认最多 8 次模型请求，长证据可分页回读 |
-| Python 执行器 | 核对应用、实例及授权动作，复查业务状态，记录执行和验收回执 |
+## 为什么使用 RobotOps
 
-例如，相机重新接入后，进程可能还活着，画面却没有更新。启用 `allow_health_check` 后，Agent 可调用登记的只读探针检查业务输出。已恢复时可申请仅复核，仍异常时可建议执行登记的重连动作。读数未知时禁止据此重连。**报告提交成功和业务恢复是两个独立状态。**
+机器人应用往往由多个组件协同运行。一个上游节点异常可能引发多处告警，进程仍在运行也不代表业务输出正常。RobotOps 围绕故障调查和恢复提供以下能力：
+
+- **自动采集与调查**：采集进程、设备和 ROS Topic 异常，通过 LangGraph 编排工具调用，结合现场观测生成诊断报告。
+- **跨模块故障关联**：利用组件依赖和事件时间关联上下游告警，为调查提供传播路径与排查顺序。
+- **证据感知上下文管理**：整理调查历史，保留关键证据及工具消息配对，支持按需回读证据原文。
+- **知识检索与过程追溯**：检索本地知识页和已确认案例，保存调查证据、调用轨迹与恢复回执。
+- **受约束的恢复**：从预登记动作中选择恢复方案，执行前复核现场，执行后通过业务探针验收。
+
+## 工作流程
+
+```mermaid
+flowchart LR
+    A[进程 / 设备 / ROS Topic] --> B[故障采集与持久化]
+    B --> C[事件关联]
+    C --> D[Agent 调查]
+    K[知识页与历史案例] --> D
+    O[现场观测工具] --> D
+    D --> E[诊断报告]
+    E --> F[恢复动作复核与执行]
+    F --> G[业务验收与结果追溯]
+```
+
+例如，视觉组件和规划组件相继报警时，RobotOps 可以根据依赖关系关联事件，结合进程状态和 Topic 读数调查，并在动作验收后复核下游业务状态。
 
 ## 快速开始
 
-需要 Linux、Python 3.11+，以及支持 FTS5 和 JSON 函数的 SQLite。用 uv 从锁文件安装。
+需要 Linux、Python 3.11+ 和支持 FTS5、JSON 函数的 SQLite。
 
 ```bash
 git clone --branch dev_zjh https://github.com/yishian6/RobotOps.git
@@ -25,72 +42,56 @@ cd RobotOps
 uv sync --locked --extra dev
 ```
 
-先跑隔离的 UDP 示例。它会创建真实子进程并验证故障观测，无需 ROS 或模型密钥。
+运行隔离的 UDP 示例，体验进程故障采集和现场观测：
 
 ```bash
 uv run python -m robotops_examples.pipeline smoke
 ```
 
-## 接入应用
+启动 API 服务，并打开 [API 文档](http://127.0.0.1:8000/docs)：
 
-在项目根目录启动 `uv run robotops serve`，通过 [本地 API](http://127.0.0.1:8000/docs) 的 `POST /applications` 登记应用，例如 `{"app_id":"camera","components":["camera"]}`。在线调查需要在本地 `.env` 中配置 `DEEPSEEK_API_KEY`。
+```bash
+uv run robotops serve
+```
 
-在两个终端分别启动 Worker 和受管程序。把示例脚本换成实际启动命令。
+通过 API 登记应用后，可以启动 Worker。在线调查需要在本地 `.env` 中配置 `DEEPSEEK_API_KEY`。
 
 ```bash
 uv run --env-file .env robotops watch-ros-facts camera
 ```
 
-```bash
-uv run robotops run --error-pattern "calibration failed" camera -- python camera_worker.py
-```
+## ROS 1 接入
 
-应用还可登记 `devices`、`progress_file` 和 `recovery_actions`。只有经过审核、可重复运行的只读验收脚本才适合开放给模型查询。模型不能指定任意命令。
-
-## 可选接入 ROS 1 Noetic
-
-构建需要 C++17、CMake 3.16+、Noetic 的 `roscpp` 和 `topic_tools`，以及 SQLite3、nlohmann/json 开发文件。
+RobotOps 提供 C++17 采集器，支持 ROS 1 Topic 首帧超时和停发监测。采集事实持久化后通过 Unix Socket 通知 Worker，也支持多 Topic 统一监控。
 
 ```bash
 source /opt/ros/noetic/setup.bash
 cmake -S cpp/ros1_facts -B build/ros1_facts -DPYTHON_EXECUTABLE=/usr/bin/python3
 cmake --build build/ros1_facts --parallel 2
-mkdir -p data
 ```
 
-使用同一个 ROS Master 和数据目录。将上面的 Worker 命令换成下面第一条，再在已加载 Noetic 的另一终端启动采集器。
+应用的组件、Topic、依赖关系和可执行的恢复动作通过应用契约登记。
 
-```bash
-# 终端一，启动接收事实和调用模型的 Worker。
-uv run --env-file .env robotops watch-ros-facts camera \
-  --socket data/camera-ros-facts.sock --facts-db data/camera-ros-facts.db
+## 技术栈
 
-# 终端二，加载 Noetic 后启动采集器。
-build/ros1_facts/robotops_ros1_facts camera /camera/image_raw 2000 \
-  data/camera-ros-facts.sock data/camera-ros-facts.db --startup-timeout-ms 10000
-```
+Python · C++17 · LangGraph · DeepSeek · ROS 1 · SQLite · Redis（可选）
 
-示例等待首条消息 10 秒，收到消息后连续 2 秒未更新即触发调查。独立 launch 可选用一次性退出重启和原 Topic 验收，该模式与登记恢复动作互斥。
+## 项目结构
 
-```bash
-uv run robotops run --restart-on-exit --verify-topic /camera/image_raw \
-  --ros-facts-bin build/ros1_facts/robotops_ros1_facts camera -- \
-  roslaunch camera_driver camera.launch
-```
+| 目录 | 内容 |
+| --- | --- |
+| [`src/robotops/agent/`](src/robotops/agent/) | Agent 编排、上下文管理与恢复动作 |
+| [`src/robotops/`](src/robotops/) | API、事件存储、调查工具与 Worker |
+| [`cpp/ros1_facts/`](cpp/ros1_facts/) | ROS 1 Topic 采集器 |
+| [`config/`](config/) | 运行配置、Prompt、Skill 与知识页 |
+| [`examples/`](examples/) | 示例应用 |
+| [`benchmarks/`](benchmarks/) · [`tests/`](tests/) | 实验与自动化测试 |
 
-## 查看结果
-
-- `GET /incidents/{id}` 查看事件和验收回执，通过 `automatic_run_id` 找到调查。
-- `GET /runs/{run_id}` 查看报告。`COMPLETED` 表示报告已提交，事件为 `RESOLVED` 才表示验收通过。
-- 默认目录 `data/` 下，`runtime.db` 保存事件、报告和结构化观测，`evidence/` 保存外置原文，`traces/` 保存调用轨迹。ROS 事实库独立指定。Redis 可选，用于缓存证据分页。
-
-[运行配置](config/robotops.toml) · [调查 Skill](config/skills) · [知识库](config/knowledge)
-
-## 本地验证
+运行测试：
 
 ```bash
 uv run robotops check-prompts
 uv run pytest -q -rs
 ```
 
-加载 Noetic 并构建采集器后，设置 `ROBOTOPS_ROS1_FACTS_BIN` 指向采集器可执行文件，即可运行 ROS 集成用例。
+构建 ROS 采集器后，设置 `ROBOTOPS_ROS1_FACTS_BIN` 指向可执行文件，即可运行 ROS 集成测试。

@@ -131,9 +131,14 @@ def window_diagnostic_fields(tool: str | None, data: dict) -> dict:
     snapshot = data.get("current") if metrics else data
     view = {}
     if metrics:
-        for key in ("rates", "output_age_seconds_wall_clock"):
+        for key in ("rates", "output_age_seconds_wall_clock", "flow_analysis"):
             if isinstance(data.get(key), dict):
                 view[key] = data[key]
+        if isinstance(data.get("upstream_outputs"), list):
+            view["upstream_outputs"] = [
+                {key: row.get(key) for key in ("component", "topic", "average_rate_hz")}
+                for row in data["upstream_outputs"] if isinstance(row, dict)
+            ]
     components = snapshot.get("components") if isinstance(snapshot, dict) else None
     if isinstance(components, dict):
         sections = (

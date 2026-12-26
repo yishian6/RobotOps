@@ -20,7 +20,14 @@ from robotops.config import Config
 from robotops.models import ApplicationContract, IncidentCreate
 from robotops.probes import RosProbeObserver
 from robotops.retrieval import CaseCreate, CaseLibrary
-from robotops.ros_facts import RosFact, investigate_fact, replay_facts, watch_facts
+from robotops.ros_facts import (
+    CollectorWatch,
+    RosFact,
+    RosMonitor,
+    investigate_fact,
+    replay_facts,
+    watch_facts,
+)
 from robotops.runner import run_application
 from robotops.storage import Store
 from robotops.tools import ToolGateway
@@ -83,7 +90,7 @@ def test_ros_fact_is_dispatched_once_with_original_evidence(tmp_path, topic_fact
     assert "如提供 read_knowledge" in system and "retrieve_cases" not in system
     first = ContextSnapshots(store, run["id"]).get(1)
     assert {tool["function"]["name"] for tool in first["tools"]} == {
-        "inspect_ros_topic", "inspect_process", "query_metrics",
+        "run_diagnostic", "inspect_system", "inspect_ros_topic", "inspect_process", "query_metrics",
         "get_recent_config_changes",
         "read_knowledge", "draft_case", "read_evidence", "update_working_memory", "submit_report",
     }
@@ -196,6 +203,75 @@ def test_replay_distinguishes_missing_first_message_from_silence(tmp_path, topic
     incident, = store.incidents()
     assert "no first message" in incident["symptom"]
     assert store.incident(incident["id"])["ros_fact"] == startup
+
+
+def test_monitor_config(tmp_path):
+    (tmp_path / "robot.json").write_text(json.dumps({
+        "app_id": "robot", "components": ["camera"], "topic_publishers": {"/image": "camera"},
+    }))
+    path = tmp_path / "monitor.json"
+    options = dict(contract="robot.json", socket="facts.sock", facts_db="facts.db",
+                   overrides={"/image": {"silence_ms": 4000, "startup_timeout_ms": 3000}})
+    path.write_text(json.dumps(options))
+    monitor, app = RosMonitor.load(path)
+    assert app == "robot" and monitor.socket == tmp_path / "facts.sock"
+    assert monitor.collector_args()[5:] == [
+        "--heartbeat-ms", "5000", "--topic", "/image", "4000", "--startup-timeout-ms", "3000",
+    ]
+    for invalid in ({"offline_ms": 5000}, {"overrides": {"/unknown": {}}}, {"heartbeat_ms": 0}):
+        path.write_text(json.dumps(options | invalid))
+        with pytest.raises(ValueError):
+            RosMonitor.load(path)
+
+
+def test_heartbeat_outage_survives_worker_restart(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    store.register(ApplicationContract(app_id="robot", components=["camera"]))
+    now = 0
+    monkeypatch.setattr("robotops.ros_facts.monotonic", lambda: now)
+    watch = CollectorWatch(store, "robot", 15)
+    legacy = CollectorWatch(store, "robot", None)
+    now = 14
+    watch.update()
+    assert not store.incidents()
+    now = 15
+    legacy.update()
+    assert not store.incidents()
+    watch.update()
+    watch.update()
+    restarted = CollectorWatch(store, "robot", 15)
+    now = 30
+    restarted.update()
+    incident, = store.incidents()
+    assert incident["state"] == "OPEN" and not store.queued_automatic_incidents("robot")
+    restarted.update(received=True)
+    assert store.incident(incident["id"])["state"] == "RESOLVED"
+    now = 45
+    restarted.update()
+    assert len(store.incidents()) == 2
+
+
+def test_shared_database_replays_multiple_topics(tmp_path, topic_fact):
+    store = Store(tmp_path)
+    store.register(ApplicationContract(
+        app_id="camera", components=["camera", "vision"], dependencies={"vision": ["camera"]},
+        topic_publishers={"/smoke/output": "vision", "/image": "camera"},
+    ))
+    path = tmp_path / "shared.db"
+    write_fact_database(path, topic_fact, (1, 2, 3))
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("ALTER TABLE topic_silences ADD COLUMN topic TEXT")
+        db.execute("UPDATE topic_silences SET topic='/image' WHERE sequence=2")
+        db.execute("UPDATE topic_silences SET topic='/smoke/output' WHERE sequence=3")
+    # 旧行沿用 source.topic，第三条通知先到，前两条靠同一个回放入口补齐。
+    store.ingest_ros_fact("camera", {**topic_fact, "sequence": 3})
+    assert replay_facts(store, "camera", path, limit=1) == 1
+    assert replay_facts(store, "camera", path) == 1
+    assert replay_facts(store, "camera", path) == 0
+    rows = [store.incident(i["id"])["ros_fact"] for i in store.incidents()]
+    assert {r["sequence"]: r["topic"] for r in rows} == {1: "/smoke/output", 2: "/image", 3: "/smoke/output"}
+    first, = store.queued_automatic_incidents("camera", limit=1)
+    assert store.incident(first)["ros_fact"]["topic"] == "/image"
 
 
 def test_worker_replays_missing_facts_and_pending_tasks_after_restart(tmp_path, topic_fact, monkeypatch):
@@ -333,7 +409,7 @@ def test_fallback_report_cites_trigger_observation(
         if [tool["function"]["name"] for tool in tools] == ["submit_report"]:
             raise ModelError("Model could not finish the report")
         expected = {
-            "inspect_ros_topic", "inspect_process", "query_metrics",
+            "run_diagnostic", "inspect_system", "inspect_ros_topic", "inspect_process", "query_metrics",
             "get_recent_config_changes",
             "draft_case", "read_evidence", "update_working_memory", "submit_report",
         }
@@ -490,6 +566,7 @@ def test_collector_upgrades_legacy_facts_without_reusing_sequences(tmp_path, top
     with closing(sqlite3.connect(fact_db)) as db, db:
         latest, = db.execute("SELECT sequence, last_message_at_ms FROM topic_silences").fetchall()
         assert latest == (1, topic_fact["last_message_at_ms"])
+        assert db.execute("SELECT topic FROM topic_silences").fetchone() == (None,)
         new = db.execute(
             "INSERT INTO topic_silences (observed_at_ms, last_message_at_ms, silent_ms, threshold_ms) "
             "VALUES (?, NULL, ?, ?)",
@@ -577,6 +654,13 @@ while not rospy.is_shutdown():
             pause.unlink()
         if scenario == "startup-timeout":
             command += ["--startup-timeout-ms", "700"]
+        if scenario == "default":
+            contract = tmp_path / "contract.json"
+            contract.write_text(json.dumps({
+                "app_id": "camera", "topic_publishers": {"/smoke/output": "camera", "/offline": "other"},
+            }))
+            command[1:3] = ["--config", str(contract)]
+            command += ["--topic", "/offline", "900", "--startup-timeout-ms", "4500"]
         collector = launch(command, "collector")
 
         if scenario == "default":
@@ -606,7 +690,7 @@ while not rospy.is_shutdown():
         with closing(sqlite3.connect(f"{fact_db.as_uri()}?mode=ro", uri=True)) as database:
             database.row_factory = sqlite3.Row
             source = database.execute("SELECT id, app, topic FROM source").fetchone()
-            facts = database.execute("SELECT * FROM topic_silences").fetchall()
+            facts = database.execute("SELECT * FROM topic_silences WHERE topic='/smoke/output'").fetchall()
             fact, = facts
             if scenario == "startup-timeout":
                 assert fact["last_message_at_ms"] is None and fact["threshold_ms"] == 700
@@ -614,7 +698,7 @@ while not rospy.is_shutdown():
                 assert fact["last_message_at_ms"] > 0 and fact["threshold_ms"] == 500
             assert observation == {
                 **dict(fact), "source_id": source["id"], "app_id": source["app"],
-                "topic": source["topic"], "kind": expected_kind,
+                "kind": expected_kind,
             }
             assert database.execute(
                 "SELECT name FROM sqlite_master WHERE name='incidents'",
@@ -623,6 +707,25 @@ while not rospy.is_shutdown():
             assert database.execute(
                 "SELECT name FROM sqlite_master WHERE name='topic_silences'",
             ).fetchone() is None
+        if scenario == "default":
+            wait_until(lambda: replay_facts(store, "camera", fact_db) == 1)
+            pending, = store.queued_automatic_incidents("camera")
+            second = store.incident(pending)["ros_fact"]
+            assert second["topic"] == "/offline" and second["threshold_ms"] == 4500
+            assert second["source_id"] == observation["source_id"] and second["sequence"] == 2
+
+            # Two absent topics expire together. Failing the second INSERT must undo the first.
+            batch = tmp_path / "batch.db"
+            subprocess.run([str(binary), "--init-db", str(batch)], check=True, env=env, timeout=10)
+            with closing(sqlite3.connect(batch)) as db, db:
+                db.execute("""CREATE TRIGGER reject_second BEFORE INSERT ON topic_silences
+                              WHEN NEW.topic='/b' BEGIN SELECT RAISE(ABORT, 'second insert'); END""")
+            failed = launch([str(binary), "camera", "/a", "500", str(socket_path), str(batch),
+                             "--startup-timeout-ms", "200", "--topic", "/b", "500"], "rollback")
+            assert failed.wait(timeout=10) == 1
+            assert "second insert" in (tmp_path / "rollback.log").read_text()
+            with closing(sqlite3.connect(batch)) as db:
+                assert db.execute("SELECT count(*) FROM topic_silences").fetchone()[0] == 0
         if scenario == "startup-timeout":
             pause.unlink()
             wait_until((tmp_path / "ready").exists)

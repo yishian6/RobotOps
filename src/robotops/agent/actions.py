@@ -5,6 +5,7 @@ import os
 import signal
 import stat
 import subprocess
+from datetime import datetime
 
 from ..models import ApplicationContract, RecoveryAction, utc_now
 from ..observations import ObservationUnavailable, inspect_progress
@@ -65,6 +66,42 @@ def _device_block(event: dict, contract: ApplicationContract) -> str | None:
     return None
 
 
+def _target_receipt(db, incident_id, action, execution):
+    """运行中的动作跨时间窗互斥。已结束的动作只复核同一窗口内的旧告警。"""
+    running = db.execute(
+        """SELECT 1 FROM action_receipts a
+           JOIN incidents i ON i.id=a.incident_id
+           JOIN runs r ON r.id=a.run_id
+           LEFT JOIN execution_exits x ON x.incident_id=i.id
+           LEFT JOIN runner_events e ON e.incident_id=i.id
+           WHERE a.state='RUNNING' AND a.action=? AND i.id!=?
+             AND i.app_id=(SELECT app_id FROM incidents WHERE id=?)
+             AND (? IS NULL OR coalesce(x.execution_id,e.execution_id,?)=?)
+             AND json_extract(r.report,'$.recommended_action.target')=? LIMIT 1""",
+        (action["action"], incident_id, incident_id, execution, execution, execution, action["target"]),
+    ).fetchone()
+    if running:
+        return "RUNNING"
+    # 两侧均有实例 ID 时，execute_action 已按实例检查完整历史。
+    prior = db.execute(
+        """SELECT s.observed_at_ms, a.updated_at FROM incident_signals s
+           JOIN incident_signals p ON p.app_id=s.app_id
+             AND p.observed_at_ms BETWEEN s.observed_at_ms-30000 AND s.observed_at_ms+30000
+           JOIN action_receipts a ON a.incident_id=p.incident_id
+           JOIN runs r ON r.id=a.run_id
+           WHERE s.incident_id=? AND a.action=? AND a.state IN ('PASSED','FAILED','INTERRUPTED')
+             AND (s.execution_id IS NULL OR p.execution_id IS NULL)
+             AND json_extract(r.report,'$.recommended_action.target')=?
+           ORDER BY a.updated_at DESC LIMIT 1""",
+        (incident_id, action["action"], action["target"]),
+    ).fetchone()
+    if prior:
+        finished = datetime.fromisoformat(prior["updated_at"])
+        if prior["observed_at_ms"] <= int(finished.timestamp() * 1000):
+            return "FINISHED"
+    return None
+
+
 def execute_action(store: Store, run: dict) -> None:
     """仅自动执行本次已完成调查选择的登记动作，每个事件最多一次。"""
     report = run.get("report") or {}
@@ -121,6 +158,11 @@ def execute_action(store: Store, run: dict) -> None:
             ).fetchone()
             if previous and previous["state"] == "RUNNING":
                 blocked = "同一实例的恢复动作仍在执行"
+        linked = None if blocked else _target_receipt(db, incident_id, action, execution)
+        if linked == "RUNNING":
+            blocked = "其他事件正在执行同一目标动作"
+        elif linked and not spec.allow_health_check:
+            blocked = "其他事件已认领同一目标动作，未授权业务复核，不重复执行"
         if blocked:
             _finish_action(db, incident_id, "BLOCKED", blocked)
             return
@@ -140,7 +182,7 @@ def execute_action(store: Store, run: dict) -> None:
                 blocked = "业务复核未通过，仅验收的报告不能执行恢复动作"
             elif (returned or spec.allow_health_check) and status not in (0, 1):
                 blocked = f"业务复核异常退出 {status}，未执行动作"
-        related = previous and saved["created_at"] <= previous["updated_at"]
+        related = linked or (previous and saved["created_at"] <= previous["updated_at"])
         if not (blocked or verified or related) and spec.precheck:
             stage = "恢复预检"
             status = _command(spec.precheck, spec.timeout_seconds)

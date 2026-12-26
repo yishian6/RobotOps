@@ -12,6 +12,7 @@ import os
 import re
 import stat
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .observations import ObservationSource, ObservationUnavailable
@@ -84,7 +85,7 @@ class RosProbeObserver:
     """
         用 ROS 1 标准命令实现只读观测，服务任何应用，不需要按应用写适配器。
 
-        `topic` 来自本次事件的触发事实，所以模型不能把探针指向别的 Topic。
+        默认采样触发 Topic 及直接上游，也可单独采样契约登记的 Topic。
         命令都经 `run_command` 执行：无 shell、有超时、有输出上限。
     """
 
@@ -116,16 +117,20 @@ class RosProbeObserver:
 
         命令本身是周期性的，到达采样窗口后主动超时并保留已经输出的部分。
         """
+        return self._sample_rate(self.topic, sample_seconds)
+
+    @staticmethod
+    def _sample_rate(topic: str, sample_seconds: float) -> dict:
         window = max(0.1, float(sample_seconds))
         # 不加 -w：固定窗口会在低频 Topic 上一直等不够条数，2 秒内算不出速率。
         text = run_command(
-            ["rostopic", "hz", self.topic],
+            ["rostopic", "hz", topic],
             timeout=window + 1.0, allow_partial=True,
         )
         rate = parse_average_rate(text)
         result = {
             "source": "rostopic hz",
-            "topic": self.topic,
+            "topic": topic,
             "window_seconds": window,
             "average_rate_hz": rate,
             "raw": text,
@@ -135,22 +140,55 @@ class RosProbeObserver:
             result["note"] = "采样窗口内没有收到足够消息，无法计算平均速率；这不等于速率为 0。"
         return result
 
-    def search_logs(self, keyword: str, limit: int, since) -> dict:
+    def sample_chain(self, contract: dict, seconds: float, topic: str | None = None) -> dict:
+        """仅采样登记的直接上游输出，不把发布速率当作下游接收速率。"""
+        publishers = contract.get("topic_publishers", {})
+        if topic and topic != self.topic:
+            if topic not in publishers:
+                raise ObservationUnavailable("Sampling requires a registered Topic")
+            return {**self._sample_rate(topic, seconds), "component": publishers[topic]}
+        component = publishers.get(self.topic)
+        parents = contract.get("dependencies", {}).get(component, [])
+        topics = sorted(t for t, owner in publishers.items() if owner in parents)
+        if not topics:
+            current = self.query_metrics(seconds)
+            if component:
+                current["component"] = component
+            return current
+
+        def sample(topic):
+            try:
+                return self._sample_rate(topic, seconds)
+            except ObservationUnavailable as exc:
+                return {"topic": topic, "average_rate_hz": None, "error": str(exc)}
+
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            current, *others = pool.map(sample, [self.topic, *topics[:4]])
+        current["component"] = component
+        current["upstream_outputs"] = [
+            {"component": publishers[row["topic"]], **row} for row in others
+        ]
+        current["omitted_topics"] = len(topics) - len(others)
+        return current
+
+    def search_logs(self, keyword: str, limit: int, since, filename: str = "") -> dict:
         """Search only the configured directory for this application."""
         roots = log_roots(self.app_id)
         if not roots:
             raise ObservationUnavailable("No log directory configured for this application")
-        files = discover_log_files(roots, since)
+        files = discover_log_files(roots, since, filename)
+        scanned = 0
         needle = keyword.casefold()
         rows: list[dict] = []
         for path in files:
+            scanned += 1
             rows.extend(_search_log_file(path, needle, limit - len(rows)))
             if len(rows) >= limit:
                 break
         return {
             "source": "project_log_files",
             "roots": [str(root) for root in roots],
-            "files_scanned": len(files),
+            "files_scanned": scanned,
             "rows": rows,
             # A bounded tail and file count never establish full history coverage.
             "truncated": True,
@@ -216,7 +254,7 @@ def log_roots(app_id: str) -> list[Path]:
     return roots
 
 
-def discover_log_files(roots: list[Path], since=None) -> list[Path]:
+def discover_log_files(roots: list[Path], since=None, filename: str = "") -> list[Path]:
     """
         在根目录下挑选最近的日志文件。
 
@@ -243,7 +281,7 @@ def discover_log_files(roots: list[Path], since=None) -> list[Path]:
                 if name not in SKIP_DIRS and not name.startswith(".")
             ]
             for name in filenames:
-                if not name.endswith(LOG_SUFFIXES):
+                if not name.endswith(LOG_SUFFIXES) or filename.casefold() not in name.casefold():
                     continue
                 path = current / name
                 try:
